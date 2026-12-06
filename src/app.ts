@@ -1,0 +1,164 @@
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import {
+  createBetterAuth,
+  createBetterAuthSessionResolver,
+  type BetterAuthInstance,
+  type SessionResolver,
+} from './auth/auth.js';
+import type { Env } from './config/env.js';
+import { checkDbHealth as defaultCheckDbHealth } from './db/client.js';
+import { PgTenantRepository, type TenantRepository } from './db/tenant/tenant-lookup.js';
+import { attachSessionMiddleware } from './middleware/auth.js';
+import { globalErrorHandler, notFoundHandler } from './middleware/error-handler.js';
+import { createRateLimiter, type RateLimitStore } from './middleware/rate-limit.js';
+import { requestContextMiddleware } from './middleware/request-id.js';
+import { securityHeadersMiddleware } from './middleware/security-headers.js';
+import {
+  PgFinanceService,
+  type FinanceService,
+} from './modules/finance/finance.service.js';
+import {
+  PgOperationsService,
+  type OperationsService,
+} from './modules/operations/operations.service.js';
+import {
+  PgPortalsService,
+  type PortalsService,
+} from './modules/portals/portals.service.js';
+import {
+  PgSchoolMasterService,
+  type SchoolMasterService,
+} from './modules/school-master/school-master.service.js';
+import {
+  PgSuperAdminService,
+  type SuperAdminService,
+} from './modules/super-admin/super-admin.service.js';
+import {
+  PgTeachersService,
+  type TeachersService,
+} from './modules/teachers/teachers.service.js';
+import { createHealthRoutes } from './routes/health.routes.js';
+import { createApiV1Routes } from './routes/index.js';
+import type { AppEnv } from './types/hono.js';
+
+export interface CreateAppDeps {
+  env: Env;
+  tenantRepository?: TenantRepository;
+  superAdminService?: SuperAdminService;
+  schoolMasterService?: SchoolMasterService;
+  teachersService?: TeachersService;
+  portalsService?: PortalsService;
+  financeService?: FinanceService;
+  operationsService?: OperationsService;
+  checkDbHealth?: () => Promise<{ ok: boolean; latencyMs: number }>;
+  rateLimitStore?: RateLimitStore;
+  auth?: BetterAuthInstance;
+  sessionResolver?: SessionResolver;
+}
+
+export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
+  const { env } = deps;
+  const app = new Hono<AppEnv>();
+
+  const defaultTenantRepo = new PgTenantRepository();
+  const tenantRepository = deps.tenantRepository ?? defaultTenantRepo;
+  const superAdminService =
+    deps.superAdminService ??
+    new PgSuperAdminService({
+      tenantRepository: tenantRepository instanceof PgTenantRepository ? tenantRepository : undefined,
+    });
+  const schoolMasterService = deps.schoolMasterService ?? new PgSchoolMasterService();
+  const teachersService = deps.teachersService ?? new PgTeachersService();
+  const portalsService = deps.portalsService ?? new PgPortalsService();
+  const financeService = deps.financeService ?? new PgFinanceService();
+  const operationsService = deps.operationsService ?? new PgOperationsService();
+  const checkDbHealth = deps.checkDbHealth ?? defaultCheckDbHealth;
+  const auth = deps.auth ?? (deps.sessionResolver ? undefined : createBetterAuth(env));
+  const sessionResolver =
+    deps.sessionResolver ?? (auth ? createBetterAuthSessionResolver(auth) : { getSession: async () => null });
+
+  // 1. Request ID & structured Pino logging
+  app.use('*', requestContextMiddleware());
+
+  // 2. Enterprise Security Headers
+  app.use('*', securityHeadersMiddleware(env.NODE_ENV === 'production'));
+
+  // 3. Strict CORS (supports credentials for HttpOnly cookies)
+  app.use(
+    '*',
+    cors({
+      origin: (origin) => {
+        if (!origin) return undefined;
+        if (env.CORS_ORIGINS.includes(origin)) return origin;
+        const base = env.APP_BASE_DOMAIN.toLowerCase();
+        try {
+          const url = new URL(origin);
+          if (url.hostname.toLowerCase().endsWith(`.${base}`)) {
+            return origin;
+          }
+        } catch {
+          return undefined;
+        }
+        return undefined;
+      },
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Tenant-Slug'],
+      exposeHeaders: ['X-Request-Id', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset'],
+      credentials: true,
+      maxAge: 600,
+    }),
+  );
+
+  // 4. Health checks (unthrottled for load balancers)
+  app.route('/health', createHealthRoutes({ checkDbHealth }));
+
+  // 5. Strict Brute-Force Rate Limiting + Better Auth Endpoints (/api/auth/*)
+  if (auth) {
+    app.use(
+      '/api/auth/*',
+      createRateLimiter({
+        windowMs: env.RATE_LIMIT_WINDOW_MS,
+        maxRequests: env.AUTH_RATE_LIMIT_MAX_REQUESTS,
+        keyPrefix: 'auth',
+        store: deps.rateLimitStore,
+      }),
+    );
+
+    app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw));
+  }
+
+  // 6. Global API Rate Limiting & Session Hydration for /api/v1/*
+  app.use(
+    '/api/v1/*',
+    createRateLimiter({
+      windowMs: env.RATE_LIMIT_WINDOW_MS,
+      maxRequests: env.RATE_LIMIT_MAX_REQUESTS,
+      keyPrefix: 'api',
+      store: deps.rateLimitStore,
+    }),
+  );
+  app.use('/api/v1/*', attachSessionMiddleware(sessionResolver));
+
+  // 7. Versioned API routes
+  app.route(
+    '/api/v1',
+    createApiV1Routes({
+      tenantRepository,
+      superAdminService,
+      schoolMasterService,
+      teachersService,
+      portalsService,
+      financeService,
+      operationsService,
+      paymentWebhookSecret: env.PAYMENT_WEBHOOK_SECRET,
+      baseDomain: env.APP_BASE_DOMAIN,
+    }),
+  );
+
+  // 8. Zero-Leak Error & 404 Handlers
+  app.onError(globalErrorHandler);
+  app.notFound(notFoundHandler);
+
+  return app;
+}

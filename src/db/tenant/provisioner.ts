@@ -1,0 +1,708 @@
+import { logger } from '../../lib/logger.js';
+import { getDirectPool } from '../client.js';
+import { quoteIdent } from './schema-name.js';
+
+export interface TenantMigration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+/**
+ * Versioned SQL migrations applied inside every isolated `tenant_<slug>` schema.
+ * Append new versions as Phases 2–7 introduce domain tables (users, students, fees, marks, etc.).
+ * Never mutate an already-released migration version.
+ */
+export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
+  {
+    version: 1,
+    name: '0001_tenant_baseline',
+    sql: `
+      CREATE TABLE IF NOT EXISTS school_settings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        school_name TEXT NOT NULL,
+        academic_year_current TEXT NOT NULL DEFAULT '2026-2027',
+        contact_email TEXT,
+        contact_phone TEXT,
+        address TEXT,
+        branding JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS tenant_audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        actor_id TEXT,
+        actor_role TEXT,
+        action TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT,
+        request_id TEXT,
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS tenant_audit_logs_created_at_idx
+        ON tenant_audit_logs (created_at);
+
+      CREATE INDEX IF NOT EXISTS tenant_audit_logs_entity_idx
+        ON tenant_audit_logs (entity_type, entity_id);
+    `,
+  },
+  {
+    version: 2,
+    name: '0002_school_master_and_academics',
+    sql: `
+      CREATE TABLE IF NOT EXISTS academic_years (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT NOT NULL,
+        start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        is_current BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS academic_years_name_uidx ON academic_years (name);
+
+      CREATE TABLE IF NOT EXISTS staff_profiles (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        auth_user_id TEXT,
+        employee_code TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT,
+        designation TEXT NOT NULL,
+        primary_role TEXT NOT NULL,
+        qualification TEXT,
+        date_of_joining DATE,
+        photo_url TEXT,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_profiles_employee_code_uidx ON staff_profiles (employee_code);
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_profiles_email_uidx ON staff_profiles (email);
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_profiles_auth_user_id_uidx ON staff_profiles (auth_user_id);
+      CREATE INDEX IF NOT EXISTS staff_profiles_role_active_idx ON staff_profiles (primary_role, is_active);
+
+      CREATE TABLE IF NOT EXISTS classes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        grade_name TEXT NOT NULL,
+        section TEXT NOT NULL,
+        display_order INTEGER NOT NULL DEFAULT 0,
+        capacity INTEGER NOT NULL DEFAULT 40,
+        class_teacher_staff_id UUID REFERENCES staff_profiles(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS classes_year_grade_section_uidx
+        ON classes (academic_year_id, grade_name, section);
+      CREATE INDEX IF NOT EXISTS classes_class_teacher_idx ON classes (class_teacher_staff_id);
+
+      CREATE TABLE IF NOT EXISTS subjects (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        code TEXT NOT NULL,
+        name TEXT NOT NULL,
+        department TEXT,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS subjects_code_uidx ON subjects (code);
+
+      CREATE TABLE IF NOT EXISTS subject_teacher_assignments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS sta_year_class_subject_uidx
+        ON subject_teacher_assignments (academic_year_id, class_id, subject_id);
+      CREATE INDEX IF NOT EXISTS sta_staff_id_idx ON subject_teacher_assignments (staff_id);
+
+      CREATE TABLE IF NOT EXISTS students (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        auth_user_id TEXT,
+        admission_number TEXT NOT NULL,
+        roll_number TEXT,
+        full_name TEXT NOT NULL,
+        date_of_birth DATE,
+        gender TEXT,
+        blood_group TEXT,
+        photo_url TEXT,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        parent_name TEXT NOT NULL,
+        parent_phone TEXT NOT NULL,
+        parent_email TEXT,
+        parent_auth_user_id TEXT,
+        address TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS students_admission_number_uidx ON students (admission_number);
+      CREATE INDEX IF NOT EXISTS students_class_status_idx ON students (class_id, status);
+      CREATE INDEX IF NOT EXISTS students_auth_user_id_idx ON students (auth_user_id);
+      CREATE INDEX IF NOT EXISTS students_parent_auth_user_id_idx ON students (parent_auth_user_id);
+
+      CREATE TABLE IF NOT EXISTS timetable_slots (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        day_of_week SMALLINT NOT NULL,
+        period_number SMALLINT NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        room_number TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS timetable_class_day_period_uidx
+        ON timetable_slots (class_id, day_of_week, period_number);
+      CREATE INDEX IF NOT EXISTS timetable_staff_day_idx ON timetable_slots (staff_id, day_of_week);
+
+      CREATE TABLE IF NOT EXISTS announcements (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'general',
+        target_audience TEXT NOT NULL DEFAULT 'all',
+        target_class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        published_by_user_id TEXT NOT NULL,
+        published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS announcements_audience_published_idx
+        ON announcements (target_audience, published_at);
+      CREATE INDEX IF NOT EXISTS announcements_target_class_idx ON announcements (target_class_id);
+    `,
+  },
+  {
+    version: 3,
+    name: '0003_teacher_modules_attendance_marks_doubts_syllabus',
+    sql: `
+      CREATE TABLE IF NOT EXISTS attendance_records (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        attendance_date DATE NOT NULL,
+        status TEXT NOT NULL,
+        remarks TEXT,
+        marked_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS attendance_student_date_uidx
+        ON attendance_records (student_id, attendance_date);
+      CREATE INDEX IF NOT EXISTS attendance_class_date_idx
+        ON attendance_records (class_id, attendance_date);
+
+      CREATE TABLE IF NOT EXISTS parent_broadcasts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        due_date DATE,
+        sent_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS parent_broadcasts_class_created_idx
+        ON parent_broadcasts (class_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS behavior_ratings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        category TEXT NOT NULL,
+        rating SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        notes TEXT,
+        rated_by_user_id TEXT NOT NULL,
+        rated_on DATE NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS behavior_ratings_student_date_idx
+        ON behavior_ratings (student_id, rated_on);
+
+      CREATE TABLE IF NOT EXISTS pta_appointments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        requested_by_user_id TEXT NOT NULL,
+        teacher_staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        scheduled_start TIMESTAMPTZ NOT NULL,
+        scheduled_end TIMESTAMPTZ NOT NULL,
+        status TEXT NOT NULL DEFAULT 'requested',
+        parent_agenda TEXT,
+        meeting_notes TEXT,
+        follow_up_action TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS pta_teacher_status_start_idx
+        ON pta_appointments (teacher_staff_id, status, scheduled_start);
+      CREATE INDEX IF NOT EXISTS pta_student_start_idx
+        ON pta_appointments (student_id, scheduled_start);
+
+      CREATE TABLE IF NOT EXISTS exams (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        exam_type TEXT NOT NULL,
+        exam_date DATE NOT NULL,
+        max_marks DOUBLE PRECISION NOT NULL DEFAULT 100,
+        chapter_topic TEXT,
+        created_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS exams_class_subject_date_idx
+        ON exams (class_id, subject_id, exam_date);
+
+      CREATE TABLE IF NOT EXISTS exam_marks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        exam_id UUID NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        marks_obtained DOUBLE PRECISION NOT NULL,
+        percentage DOUBLE PRECISION NOT NULL,
+        bucket TEXT NOT NULL,
+        is_absent BOOLEAN NOT NULL DEFAULT FALSE,
+        remarks TEXT,
+        entered_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS exam_marks_exam_student_uidx
+        ON exam_marks (exam_id, student_id);
+      CREATE INDEX IF NOT EXISTS exam_marks_exam_bucket_idx
+        ON exam_marks (exam_id, bucket);
+      CREATE INDEX IF NOT EXISTS exam_marks_student_idx
+        ON exam_marks (student_id);
+
+      CREATE TABLE IF NOT EXISTS doubt_tickets (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        assigned_staff_id UUID REFERENCES staff_profiles(id) ON DELETE SET NULL,
+        chapter_topic TEXT,
+        question TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        answer TEXT,
+        resolved_by_user_id TEXT,
+        resolved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS doubt_tickets_subject_status_idx
+        ON doubt_tickets (subject_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS doubt_tickets_student_idx
+        ON doubt_tickets (student_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS syllabus_topics (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        chapter_number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        target_date DATE,
+        completed_at TIMESTAMPTZ,
+        updated_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS syllabus_class_subject_chapter_idx
+        ON syllabus_topics (class_id, subject_id, chapter_number);
+    `,
+  },
+  {
+    version: 4,
+    name: '0004_student_and_parent_portals',
+    sql: `
+      CREATE TABLE IF NOT EXISTS homework_assignments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        assigned_by_user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        attachment_url TEXT,
+        due_date DATE NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS homework_class_due_idx
+        ON homework_assignments (class_id, due_date);
+
+      CREATE TABLE IF NOT EXISTS homework_submissions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        homework_id UUID NOT NULL REFERENCES homework_assignments(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'submitted',
+        submission_text TEXT,
+        attachment_url TEXT,
+        submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        teacher_feedback TEXT,
+        reviewed_at TIMESTAMPTZ
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS homework_submissions_hw_student_uidx
+        ON homework_submissions (homework_id, student_id);
+      CREATE INDEX IF NOT EXISTS homework_submissions_student_idx
+        ON homework_submissions (student_id);
+
+      CREATE TABLE IF NOT EXISTS student_badges (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        badge_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        icon TEXT,
+        awarded_by_user_id TEXT NOT NULL,
+        awarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS student_badges_student_awarded_idx
+        ON student_badges (student_id, awarded_at);
+
+      CREATE TABLE IF NOT EXISTS library_books (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        isbn TEXT,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL,
+        category TEXT NOT NULL,
+        total_copies INTEGER NOT NULL DEFAULT 1,
+        available_copies INTEGER NOT NULL DEFAULT 1,
+        digital_url TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS library_books_category_title_idx
+        ON library_books (category, title);
+
+      CREATE TABLE IF NOT EXISTS library_loans (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        book_id UUID NOT NULL REFERENCES library_books(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        borrowed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        due_date DATE NOT NULL,
+        returned_at TIMESTAMPTZ,
+        status TEXT NOT NULL DEFAULT 'borrowed'
+      );
+      CREATE INDEX IF NOT EXISTS library_loans_student_status_idx
+        ON library_loans (student_id, status);
+
+      CREATE TABLE IF NOT EXISTS ai_smart_notes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        exam_id UUID REFERENCES exams(id) ON DELETE SET NULL,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        chapter_topic TEXT NOT NULL,
+        target_bucket TEXT NOT NULL,
+        summary_keywords JSONB NOT NULL DEFAULT '[]'::jsonb,
+        short_answers JSONB NOT NULL DEFAULT '[]'::jsonb,
+        bullet_flowchart JSONB NOT NULL DEFAULT '[]'::jsonb,
+        hots_questions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        reference_links JSONB NOT NULL DEFAULT '[]'::jsonb,
+        generated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS ai_smart_notes_student_generated_idx
+        ON ai_smart_notes (student_id, generated_at);
+    `,
+  },
+  {
+    version: 5,
+    name: '0005_finance_hr_inventory_transport',
+    sql: `
+      CREATE TABLE IF NOT EXISTS fee_structures (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        class_id UUID REFERENCES classes(id) ON DELETE CASCADE,
+        category TEXT NOT NULL,
+        name TEXT NOT NULL,
+        amount_minor_units INTEGER NOT NULL CHECK (amount_minor_units >= 0),
+        due_date DATE NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS fee_structures_year_class_idx
+        ON fee_structures (academic_year_id, class_id);
+
+      CREATE TABLE IF NOT EXISTS student_fee_ledgers (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        fee_structure_id UUID REFERENCES fee_structures(id) ON DELETE SET NULL,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        amount_due_minor_units INTEGER NOT NULL CHECK (amount_due_minor_units >= 0),
+        amount_paid_minor_units INTEGER NOT NULL DEFAULT 0 CHECK (amount_paid_minor_units >= 0),
+        due_date DATE NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS student_fee_ledgers_student_status_idx
+        ON student_fee_ledgers (student_id, status);
+      CREATE INDEX IF NOT EXISTS student_fee_ledgers_due_date_idx
+        ON student_fee_ledgers (due_date, status);
+
+      CREATE TABLE IF NOT EXISTS fee_payments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        ledger_id UUID NOT NULL REFERENCES student_fee_ledgers(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        amount_minor_units INTEGER NOT NULL CHECK (amount_minor_units > 0),
+        payment_method TEXT NOT NULL,
+        gateway_order_id TEXT,
+        gateway_payment_id TEXT,
+        receipt_number TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'initiated',
+        paid_at TIMESTAMPTZ,
+        recorded_by_user_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS fee_payments_receipt_number_uidx ON fee_payments (receipt_number);
+      CREATE UNIQUE INDEX IF NOT EXISTS fee_payments_gateway_payment_uidx ON fee_payments (gateway_payment_id);
+      CREATE INDEX IF NOT EXISTS fee_payments_student_idx ON fee_payments (student_id, created_at);
+      CREATE INDEX IF NOT EXISTS fee_payments_ledger_idx ON fee_payments (ledger_id);
+
+      CREATE TABLE IF NOT EXISTS fee_reminder_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        ledger_id UUID NOT NULL REFERENCES student_fee_ledgers(id) ON DELETE CASCADE,
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        payment_link TEXT,
+        triggered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS fee_reminder_logs_ledger_idx
+        ON fee_reminder_logs (ledger_id, triggered_at);
+
+      CREATE TABLE IF NOT EXISTS staff_leave_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        leave_type TEXT NOT NULL,
+        start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        days_count INTEGER NOT NULL CHECK (days_count > 0),
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        reviewed_by_user_id TEXT,
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS staff_leave_staff_status_idx
+        ON staff_leave_requests (staff_id, status);
+
+      CREATE TABLE IF NOT EXISTS payroll_runs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        pay_month TEXT NOT NULL,
+        working_days INTEGER NOT NULL DEFAULT 26,
+        lop_days INTEGER NOT NULL DEFAULT 0,
+        gross_minor_units INTEGER NOT NULL CHECK (gross_minor_units >= 0),
+        lop_deduction_minor_units INTEGER NOT NULL DEFAULT 0,
+        pf_deduction_minor_units INTEGER NOT NULL DEFAULT 0,
+        other_deductions_minor_units INTEGER NOT NULL DEFAULT 0,
+        net_minor_units INTEGER NOT NULL CHECK (net_minor_units >= 0),
+        status TEXT NOT NULL DEFAULT 'finalized',
+        payslip_number TEXT NOT NULL,
+        paid_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS payroll_runs_staff_month_uidx
+        ON payroll_runs (staff_id, pay_month);
+      CREATE UNIQUE INDEX IF NOT EXISTS payroll_runs_payslip_number_uidx
+        ON payroll_runs (payslip_number);
+
+      CREATE TABLE IF NOT EXISTS school_expenses (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        category TEXT NOT NULL,
+        description TEXT NOT NULL,
+        amount_minor_units INTEGER NOT NULL CHECK (amount_minor_units > 0),
+        expense_date DATE NOT NULL,
+        vendor_name TEXT,
+        invoice_ref TEXT,
+        recorded_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS school_expenses_date_category_idx
+        ON school_expenses (expense_date, category);
+
+      CREATE TABLE IF NOT EXISTS inventory_items (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        sku TEXT NOT NULL,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        quantity_in_stock INTEGER NOT NULL DEFAULT 0 CHECK (quantity_in_stock >= 0),
+        reorder_level INTEGER NOT NULL DEFAULT 10,
+        unit_cost_minor_units INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS inventory_items_sku_uidx ON inventory_items (sku);
+      CREATE INDEX IF NOT EXISTS inventory_items_category_idx ON inventory_items (category);
+
+      CREATE TABLE IF NOT EXISTS bus_routes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        route_code TEXT NOT NULL,
+        route_name TEXT NOT NULL,
+        vehicle_number TEXT NOT NULL,
+        driver_name TEXT NOT NULL,
+        driver_phone TEXT NOT NULL,
+        stops JSONB NOT NULL DEFAULT '[]'::jsonb,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS bus_routes_code_uidx ON bus_routes (route_code);
+
+      CREATE TABLE IF NOT EXISTS student_bus_assignments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        route_id UUID NOT NULL REFERENCES bus_routes(id) ON DELETE CASCADE,
+        pickup_stop_name TEXT NOT NULL,
+        drop_stop_name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS student_bus_student_uidx ON student_bus_assignments (student_id);
+      CREATE INDEX IF NOT EXISTS student_bus_route_idx ON student_bus_assignments (route_id);
+
+      CREATE TABLE IF NOT EXISTS bus_gps_pings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        route_id UUID NOT NULL REFERENCES bus_routes(id) ON DELETE CASCADE,
+        latitude DOUBLE PRECISION NOT NULL,
+        longitude DOUBLE PRECISION NOT NULL,
+        speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 0,
+        heading DOUBLE PRECISION NOT NULL DEFAULT 0,
+        recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS bus_gps_route_recorded_idx
+        ON bus_gps_pings (route_id, recorded_at);
+    `,
+  },
+];
+
+export interface ProvisionTenantInput {
+  schemaName: string;
+  schoolName: string;
+  contactEmail?: string;
+  academicYearCurrent?: string;
+}
+
+export interface MigrationResult {
+  schemaName: string;
+  appliedVersions: number[];
+}
+
+/**
+ * Creates an isolated PostgreSQL schema for a newly onboarded school,
+ * runs all tenant migrations, and seeds its initial `school_settings` record.
+ */
+export async function provisionTenantSchema(
+  input: ProvisionTenantInput,
+): Promise<MigrationResult> {
+  const quotedSchema = quoteIdent(input.schemaName);
+  const client = await getDirectPool().connect();
+
+  try {
+    await client.query('BEGIN');
+    await client.query(`CREATE SCHEMA IF NOT EXISTS ${quotedSchema}`);
+    await client.query(`SET LOCAL search_path TO ${quotedSchema}`);
+
+    const appliedVersions = await applyPendingMigrations(client);
+
+    // Seed initial school_settings row idempotently
+    const existing = await client.query<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM school_settings',
+    );
+    if (Number(existing.rows[0]?.count ?? 0) === 0) {
+      await client.query(
+        `INSERT INTO school_settings (school_name, contact_email, academic_year_current)
+         VALUES ($1, $2, $3)`,
+        [
+          input.schoolName,
+          input.contactEmail ?? null,
+          input.academicYearCurrent ?? '2026-2027',
+        ],
+      );
+    }
+
+    await client.query('COMMIT');
+    logger.info(
+      { schemaName: input.schemaName, appliedVersions },
+      'Provisioned isolated tenant schema',
+    );
+
+    return { schemaName: input.schemaName, appliedVersions };
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Ignore rollback errors
+    }
+    logger.error({ err, schemaName: input.schemaName }, 'Failed to provision tenant schema');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Applies any pending migrations to an existing school's isolated schema.
+ */
+export async function runTenantMigrations(schemaName: string): Promise<MigrationResult> {
+  const quotedSchema = quoteIdent(schemaName);
+  const client = await getDirectPool().connect();
+
+  try {
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL search_path TO ${quotedSchema}`);
+
+    const appliedVersions = await applyPendingMigrations(client);
+
+    await client.query('COMMIT');
+    return { schemaName, appliedVersions };
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Ignore rollback errors
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function applyPendingMigrations(
+  client: import('pg').PoolClient,
+): Promise<number[]> {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS _tenant_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  const appliedRes = await client.query<{ version: number }>(
+    'SELECT version FROM _tenant_migrations ORDER BY version ASC',
+  );
+  const appliedSet = new Set(appliedRes.rows.map((r) => r.version));
+
+  const newlyApplied: number[] = [];
+  for (const migration of TENANT_MIGRATIONS) {
+    if (appliedSet.has(migration.version)) {
+      continue;
+    }
+    await client.query(migration.sql);
+    await client.query(
+      'INSERT INTO _tenant_migrations (version, name) VALUES ($1, $2)',
+      [migration.version, migration.name],
+    );
+    newlyApplied.push(migration.version);
+  }
+
+  return newlyApplied;
+}

@@ -1,0 +1,90 @@
+import { Hono } from 'hono';
+import type { TenantRepository } from '../db/tenant/tenant-lookup.js';
+import { createTenantResolver } from '../middleware/tenant-resolver.js';
+import {
+  createFinanceRoutes,
+  createFinanceWebhookRoutes,
+  createParentFeeRoutes,
+} from '../modules/finance/finance.routes.js';
+import type { FinanceService } from '../modules/finance/finance.service.js';
+import {
+  createOperationsRoutes,
+  createParentBusRoutes,
+} from '../modules/operations/operations.routes.js';
+import type { OperationsService } from '../modules/operations/operations.service.js';
+import {
+  createParentPortalRoutes,
+  createStudentPortalRoutes,
+  createTeacherPortalFeederRoutes,
+} from '../modules/portals/portals.routes.js';
+import type { PortalsService } from '../modules/portals/portals.service.js';
+import { createSchoolMasterRoutes } from '../modules/school-master/school-master.routes.js';
+import type { SchoolMasterService } from '../modules/school-master/school-master.service.js';
+import { createSuperAdminRoutes } from '../modules/super-admin/super-admin.routes.js';
+import type { SuperAdminService } from '../modules/super-admin/super-admin.service.js';
+import { createTeachersRoutes } from '../modules/teachers/teachers.routes.js';
+import type { TeachersService } from '../modules/teachers/teachers.service.js';
+import type { AppEnv } from '../types/hono.js';
+import { createAuthProfileRoutes } from './auth-profile.routes.js';
+import { createTenantProbeRoutes } from './tenant-probe.routes.js';
+
+export interface ApiV1Deps {
+  tenantRepository: TenantRepository;
+  superAdminService: SuperAdminService;
+  schoolMasterService: SchoolMasterService;
+  teachersService: TeachersService;
+  portalsService: PortalsService;
+  financeService: FinanceService;
+  operationsService: OperationsService;
+  paymentWebhookSecret: string;
+  baseDomain: string;
+}
+
+export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
+  const api = new Hono<AppEnv>();
+
+  // Authenticated profile route (works for both Super Admin and Tenant users)
+  api.route('/auth', createAuthProfileRoutes());
+
+  // Tier 1: Master SaaS Control Panel (Super Admin only — no tenant resolution needed)
+  api.route('/super-admin', createSuperAdminRoutes(deps.superAdminService));
+
+  const tenantResolver = createTenantResolver({
+    repository: deps.tenantRepository,
+    baseDomain: deps.baseDomain,
+  });
+
+  // Tenant-scoped routes (every route here enforces isolated school workspace resolution)
+  const tenantScoped = new Hono<AppEnv>();
+  tenantScoped.use('*', tenantResolver);
+  tenantScoped.route('/tenant', createTenantProbeRoutes());
+
+  // Server-to-server Payment Gateway Webhooks (HMAC-SHA256 authenticated — mounted before cookie-session routes)
+  tenantScoped.route(
+    '/fees/webhooks',
+    createFinanceWebhookRoutes(deps.financeService, deps.paymentWebhookSecret),
+  );
+
+  // Tier 2A: School Master Data & Academic Core
+  tenantScoped.route('/', createSchoolMasterRoutes(deps.schoolMasterService));
+
+  // Tier 2B: Finance/Fees (Exclusive Admin + Parent Digital Receipts)
+  tenantScoped.route('/fees', createFinanceRoutes(deps.financeService));
+
+  // Tier 2B: Staff HR/Payroll, Expenses/Inventory & Live Bus Tracking
+  tenantScoped.route('/', createOperationsRoutes(deps.operationsService));
+
+  // Tier 3A & 3B: Class Teacher & Subject Teacher Modules (Fees Strictly Hidden)
+  tenantScoped.route('/teachers', createTeachersRoutes(deps.teachersService));
+  tenantScoped.route('/teachers', createTeacherPortalFeederRoutes(deps.portalsService));
+
+  // Tier 3C & 3D: Student & Parent PWA Portals
+  tenantScoped.route('/student', createStudentPortalRoutes(deps.portalsService));
+  tenantScoped.route('/parent', createParentPortalRoutes(deps.portalsService));
+  tenantScoped.route('/parent', createParentFeeRoutes(deps.financeService));
+  tenantScoped.route('/parent', createParentBusRoutes(deps.operationsService));
+
+  api.route('/', tenantScoped);
+
+  return api;
+}

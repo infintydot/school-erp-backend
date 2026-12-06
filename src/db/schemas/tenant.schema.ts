@@ -1,0 +1,842 @@
+import {
+  boolean,
+  date,
+  doublePrecision,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  smallint,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from 'drizzle-orm/pg-core';
+
+/**
+ * Tenant-scoped Drizzle schema.
+ * Defined without an explicit pgSchema so Drizzle resolves all tables dynamically
+ * against the active transaction's `SET LOCAL search_path TO "tenant_<slug>"`.
+ */
+
+// --- Migration v1: Baseline ---
+
+export const schoolSettings = pgTable('school_settings', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  schoolName: text('school_name').notNull(),
+  academicYearCurrent: text('academic_year_current').notNull().default('2026-2027'),
+  contactEmail: text('contact_email'),
+  contactPhone: text('contact_phone'),
+  address: text('address'),
+  branding: jsonb('branding').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const tenantAuditLogs = pgTable(
+  'tenant_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    actorId: text('actor_id'),
+    actorRole: text('actor_role'),
+    action: text('action').notNull(),
+    entityType: text('entity_type').notNull(),
+    entityId: text('entity_id'),
+    requestId: text('request_id'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('tenant_audit_logs_created_at_idx').on(table.createdAt),
+    index('tenant_audit_logs_entity_idx').on(table.entityType, table.entityId),
+  ],
+);
+
+// --- Migration v2: School Master Data & Academic Core (Phase 4) ---
+
+export const academicYears = pgTable(
+  'academic_years',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: text('name').notNull(),
+    startDate: date('start_date').notNull(),
+    endDate: date('end_date').notNull(),
+    isCurrent: boolean('is_current').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('academic_years_name_uidx').on(table.name)],
+);
+
+export const staffProfiles = pgTable(
+  'staff_profiles',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    authUserId: text('auth_user_id'),
+    employeeCode: text('employee_code').notNull(),
+    fullName: text('full_name').notNull(),
+    email: text('email').notNull(),
+    phone: text('phone'),
+    designation: text('designation').notNull(),
+    primaryRole: text('primary_role').notNull(), // SCHOOL_ADMIN | CLASS_TEACHER | SUBJECT_TEACHER
+    qualification: text('qualification'),
+    dateOfJoining: date('date_of_joining'),
+    photoUrl: text('photo_url'),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('staff_profiles_employee_code_uidx').on(table.employeeCode),
+    uniqueIndex('staff_profiles_email_uidx').on(table.email),
+    uniqueIndex('staff_profiles_auth_user_id_uidx').on(table.authUserId),
+    index('staff_profiles_role_active_idx').on(table.primaryRole, table.isActive),
+  ],
+);
+
+export const classes = pgTable(
+  'classes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    gradeName: text('grade_name').notNull(),
+    section: text('section').notNull(),
+    displayOrder: integer('display_order').notNull().default(0),
+    capacity: integer('capacity').notNull().default(40),
+    classTeacherStaffId: uuid('class_teacher_staff_id').references(() => staffProfiles.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('classes_year_grade_section_uidx').on(
+      table.academicYearId,
+      table.gradeName,
+      table.section,
+    ),
+    index('classes_class_teacher_idx').on(table.classTeacherStaffId),
+  ],
+);
+
+export const subjects = pgTable(
+  'subjects',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    code: text('code').notNull(),
+    name: text('name').notNull(),
+    department: text('department'),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('subjects_code_uidx').on(table.code)],
+);
+
+export const subjectTeacherAssignments = pgTable(
+  'subject_teacher_assignments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('sta_year_class_subject_uidx').on(
+      table.academicYearId,
+      table.classId,
+      table.subjectId,
+    ),
+    index('sta_staff_id_idx').on(table.staffId),
+  ],
+);
+
+export const students = pgTable(
+  'students',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    authUserId: text('auth_user_id'),
+    admissionNumber: text('admission_number').notNull(),
+    rollNumber: text('roll_number'),
+    fullName: text('full_name').notNull(),
+    dateOfBirth: date('date_of_birth'),
+    gender: text('gender'),
+    bloodGroup: text('blood_group'),
+    photoUrl: text('photo_url'),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    parentName: text('parent_name').notNull(),
+    parentPhone: text('parent_phone').notNull(),
+    parentEmail: text('parent_email'),
+    parentAuthUserId: text('parent_auth_user_id'),
+    address: text('address'),
+    status: text('status').notNull().default('active'), // active | graduated | transferred | inactive
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('students_admission_number_uidx').on(table.admissionNumber),
+    index('students_class_status_idx').on(table.classId, table.status),
+    index('students_auth_user_id_idx').on(table.authUserId),
+    index('students_parent_auth_user_id_idx').on(table.parentAuthUserId),
+  ],
+);
+
+export const timetableSlots = pgTable(
+  'timetable_slots',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    dayOfWeek: smallint('day_of_week').notNull(), // 1=Mon .. 6=Sat
+    periodNumber: smallint('period_number').notNull(),
+    startTime: text('start_time').notNull(), // HH:MM
+    endTime: text('end_time').notNull(), // HH:MM
+    roomNumber: text('room_number'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('timetable_class_day_period_uidx').on(
+      table.classId,
+      table.dayOfWeek,
+      table.periodNumber,
+    ),
+    index('timetable_staff_day_idx').on(table.staffId, table.dayOfWeek),
+  ],
+);
+
+export const announcements = pgTable(
+  'announcements',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    title: text('title').notNull(),
+    body: text('body').notNull(),
+    category: text('category').notNull().default('general'), // general | holiday | exam | event | urgent
+    targetAudience: text('target_audience').notNull().default('all'), // all | teachers | students | parents
+    targetClassId: uuid('target_class_id').references(() => classes.id, { onDelete: 'set null' }),
+    publishedByUserId: text('published_by_user_id').notNull(),
+    publishedAt: timestamp('published_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('announcements_audience_published_idx').on(table.targetAudience, table.publishedAt),
+    index('announcements_target_class_idx').on(table.targetClassId),
+  ],
+);
+
+// --- Migration v3: Class Teacher & Subject Teacher Modules (Phase 5) ---
+
+export const attendanceRecords = pgTable(
+  'attendance_records',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    attendanceDate: date('attendance_date').notNull(),
+    status: text('status').notNull(), // present | absent | late | excused
+    remarks: text('remarks'),
+    markedByUserId: text('marked_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('attendance_student_date_uidx').on(table.studentId, table.attendanceDate),
+    index('attendance_class_date_idx').on(table.classId, table.attendanceDate),
+  ],
+);
+
+export const parentBroadcasts = pgTable(
+  'parent_broadcasts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    dueDate: date('due_date'),
+    sentByUserId: text('sent_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('parent_broadcasts_class_created_idx').on(table.classId, table.createdAt)],
+);
+
+export const behaviorRatings = pgTable(
+  'behavior_ratings',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    category: text('category').notNull(), // discipline | conduct | sports | extracurricular | participation
+    rating: smallint('rating').notNull(), // 1..5 stars
+    notes: text('notes'),
+    ratedByUserId: text('rated_by_user_id').notNull(),
+    ratedOn: date('rated_on').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('behavior_ratings_student_date_idx').on(table.studentId, table.ratedOn)],
+);
+
+export const ptaAppointments = pgTable(
+  'pta_appointments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    requestedByUserId: text('requested_by_user_id').notNull(),
+    teacherStaffId: uuid('teacher_staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    scheduledStart: timestamp('scheduled_start', { withTimezone: true }).notNull(),
+    scheduledEnd: timestamp('scheduled_end', { withTimezone: true }).notNull(),
+    status: text('status').notNull().default('requested'), // requested | approved | rescheduled | completed | cancelled
+    parentAgenda: text('parent_agenda'),
+    meetingNotes: text('meeting_notes'),
+    followUpAction: text('follow_up_action'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('pta_teacher_status_start_idx').on(
+      table.teacherStaffId,
+      table.status,
+      table.scheduledStart,
+    ),
+    index('pta_student_start_idx').on(table.studentId, table.scheduledStart),
+  ],
+);
+
+export const exams = pgTable(
+  'exams',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    examType: text('exam_type').notNull(), // daily | monthly | quarterly | half_yearly | annual
+    examDate: date('exam_date').notNull(),
+    maxMarks: doublePrecision('max_marks').notNull().default(100),
+    chapterTopic: text('chapter_topic'),
+    createdByUserId: text('created_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('exams_class_subject_date_idx').on(table.classId, table.subjectId, table.examDate)],
+);
+
+export const examMarks = pgTable(
+  'exam_marks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    examId: uuid('exam_id')
+      .notNull()
+      .references(() => exams.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    marksObtained: doublePrecision('marks_obtained').notNull(),
+    percentage: doublePrecision('percentage').notNull(),
+    bucket: text('bucket').notNull(), // weak (<40) | average (40-89.99) | high (>=90)
+    isAbsent: boolean('is_absent').notNull().default(false),
+    remarks: text('remarks'),
+    enteredByUserId: text('entered_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('exam_marks_exam_student_uidx').on(table.examId, table.studentId),
+    index('exam_marks_exam_bucket_idx').on(table.examId, table.bucket),
+    index('exam_marks_student_idx').on(table.studentId),
+  ],
+);
+
+export const doubtTickets = pgTable(
+  'doubt_tickets',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    assignedStaffId: uuid('assigned_staff_id').references(() => staffProfiles.id, {
+      onDelete: 'set null',
+    }),
+    chapterTopic: text('chapter_topic'),
+    question: text('question').notNull(),
+    status: text('status').notNull().default('pending'), // pending | resolved
+    answer: text('answer'),
+    resolvedByUserId: text('resolved_by_user_id'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('doubt_tickets_subject_status_idx').on(table.subjectId, table.status, table.createdAt),
+    index('doubt_tickets_student_idx').on(table.studentId, table.createdAt),
+  ],
+);
+
+export const syllabusTopics = pgTable(
+  'syllabus_topics',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    chapterNumber: integer('chapter_number').notNull(),
+    title: text('title').notNull(),
+    description: text('description'),
+    status: text('status').notNull().default('pending'), // pending | in_progress | completed
+    targetDate: date('target_date'),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    updatedByUserId: text('updated_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('syllabus_class_subject_chapter_idx').on(
+      table.classId,
+      table.subjectId,
+      table.chapterNumber,
+    ),
+  ],
+);
+
+// --- Migration v4: Student & Parent Portals (Phase 6) ---
+
+export const homeworkAssignments = pgTable(
+  'homework_assignments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    classId: uuid('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    assignedByUserId: text('assigned_by_user_id').notNull(),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    attachmentUrl: text('attachment_url'),
+    dueDate: date('due_date').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('homework_class_due_idx').on(table.classId, table.dueDate)],
+);
+
+export const homeworkSubmissions = pgTable(
+  'homework_submissions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    homeworkId: uuid('homework_id')
+      .notNull()
+      .references(() => homeworkAssignments.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('submitted'), // submitted | late | reviewed
+    submissionText: text('submission_text'),
+    attachmentUrl: text('attachment_url'),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow(),
+    teacherFeedback: text('teacher_feedback'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex('homework_submissions_hw_student_uidx').on(table.homeworkId, table.studentId),
+    index('homework_submissions_student_idx').on(table.studentId),
+  ],
+);
+
+export const studentBadges = pgTable(
+  'student_badges',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    badgeCode: text('badge_code').notNull(),
+    title: text('title').notNull(),
+    description: text('description'),
+    icon: text('icon'),
+    awardedByUserId: text('awarded_by_user_id').notNull(),
+    awardedAt: timestamp('awarded_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('student_badges_student_awarded_idx').on(table.studentId, table.awardedAt)],
+);
+
+export const libraryBooks = pgTable(
+  'library_books',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    isbn: text('isbn'),
+    title: text('title').notNull(),
+    author: text('author').notNull(),
+    category: text('category').notNull(),
+    totalCopies: integer('total_copies').notNull().default(1),
+    availableCopies: integer('available_copies').notNull().default(1),
+    digitalUrl: text('digital_url'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('library_books_category_title_idx').on(table.category, table.title)],
+);
+
+export const libraryLoans = pgTable(
+  'library_loans',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    bookId: uuid('book_id')
+      .notNull()
+      .references(() => libraryBooks.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    borrowedAt: timestamp('borrowed_at', { withTimezone: true }).notNull().defaultNow(),
+    dueDate: date('due_date').notNull(),
+    returnedAt: timestamp('returned_at', { withTimezone: true }),
+    status: text('status').notNull().default('borrowed'), // borrowed | returned | overdue
+  },
+  (table) => [index('library_loans_student_status_idx').on(table.studentId, table.status)],
+);
+
+export const aiSmartNotes = pgTable(
+  'ai_smart_notes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    examId: uuid('exam_id').references(() => exams.id, { onDelete: 'set null' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    chapterTopic: text('chapter_topic').notNull(),
+    targetBucket: text('target_bucket').notNull(), // weak | high
+    summaryKeywords: jsonb('summary_keywords').$type<string[]>().notNull().default([]),
+    shortAnswers: jsonb('short_answers')
+      .$type<Array<{ question: string; answer: string }>>()
+      .notNull()
+      .default([]),
+    bulletFlowchart: jsonb('bullet_flowchart').$type<string[]>().notNull().default([]),
+    hotsQuestions: jsonb('hots_questions').$type<string[]>().notNull().default([]),
+    referenceLinks: jsonb('reference_links')
+      .$type<Array<{ title: string; url: string }>>()
+      .notNull()
+      .default([]),
+    generatedAt: timestamp('generated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('ai_smart_notes_student_generated_idx').on(table.studentId, table.generatedAt)],
+);
+
+// --- Migration v5: Finance/Fees, HR/Payroll, Inventory & Live Bus Tracking (Phase 7) ---
+
+export const feeStructures = pgTable(
+  'fee_structures',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'cascade' }),
+    category: text('category').notNull(), // admission | term | uniform | book | transport | previous_due | other
+    name: text('name').notNull(),
+    amountMinorUnits: integer('amount_minor_units').notNull(),
+    dueDate: date('due_date').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('fee_structures_year_class_idx').on(table.academicYearId, table.classId)],
+);
+
+export const studentFeeLedgers = pgTable(
+  'student_fee_ledgers',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    feeStructureId: uuid('fee_structure_id').references(() => feeStructures.id, {
+      onDelete: 'set null',
+    }),
+    category: text('category').notNull(),
+    title: text('title').notNull(),
+    amountDueMinorUnits: integer('amount_due_minor_units').notNull(),
+    amountPaidMinorUnits: integer('amount_paid_minor_units').notNull().default(0),
+    dueDate: date('due_date').notNull(),
+    status: text('status').notNull().default('pending'), // pending | partial | paid | overdue | waived
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('student_fee_ledgers_student_status_idx').on(table.studentId, table.status),
+    index('student_fee_ledgers_due_date_idx').on(table.dueDate, table.status),
+  ],
+);
+
+export const feePayments = pgTable(
+  'fee_payments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => studentFeeLedgers.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    amountMinorUnits: integer('amount_minor_units').notNull(),
+    paymentMethod: text('payment_method').notNull(), // upi | card | netbanking | cash | cheque
+    gatewayOrderId: text('gateway_order_id'),
+    gatewayPaymentId: text('gateway_payment_id'),
+    receiptNumber: text('receipt_number').notNull(),
+    status: text('status').notNull().default('initiated'), // initiated | captured | failed | refunded
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    recordedByUserId: text('recorded_by_user_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('fee_payments_receipt_number_uidx').on(table.receiptNumber),
+    uniqueIndex('fee_payments_gateway_payment_uidx').on(table.gatewayPaymentId),
+    index('fee_payments_student_idx').on(table.studentId, table.createdAt),
+    index('fee_payments_ledger_idx').on(table.ledgerId),
+  ],
+);
+
+export const feeReminderLogs = pgTable(
+  'fee_reminder_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => studentFeeLedgers.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    channel: text('channel').notNull(), // ivr_call | whatsapp
+    status: text('status').notNull().default('queued'), // queued | sent | answered | failed
+    paymentLink: text('payment_link'),
+    triggeredAt: timestamp('triggered_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('fee_reminder_logs_ledger_idx').on(table.ledgerId, table.triggeredAt)],
+);
+
+export const staffLeaveRequests = pgTable(
+  'staff_leave_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    leaveType: text('leave_type').notNull(), // casual | sick | earned | lop
+    startDate: date('start_date').notNull(),
+    endDate: date('end_date').notNull(),
+    daysCount: integer('days_count').notNull(),
+    reason: text('reason').notNull(),
+    status: text('status').notNull().default('pending'), // pending | approved | rejected
+    reviewedByUserId: text('reviewed_by_user_id'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('staff_leave_staff_status_idx').on(table.staffId, table.status)],
+);
+
+export const payrollRuns = pgTable(
+  'payroll_runs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    payMonth: text('pay_month').notNull(), // YYYY-MM
+    workingDays: integer('working_days').notNull().default(26),
+    lopDays: integer('lop_days').notNull().default(0),
+    grossMinorUnits: integer('gross_minor_units').notNull(),
+    lopDeductionMinorUnits: integer('lop_deduction_minor_units').notNull().default(0),
+    pfDeductionMinorUnits: integer('pf_deduction_minor_units').notNull().default(0),
+    otherDeductionsMinorUnits: integer('other_deductions_minor_units').notNull().default(0),
+    netMinorUnits: integer('net_minor_units').notNull(),
+    status: text('status').notNull().default('finalized'), // draft | finalized | paid
+    payslipNumber: text('payslip_number').notNull(),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('payroll_runs_staff_month_uidx').on(table.staffId, table.payMonth),
+    uniqueIndex('payroll_runs_payslip_number_uidx').on(table.payslipNumber),
+  ],
+);
+
+export const schoolExpenses = pgTable(
+  'school_expenses',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    category: text('category').notNull(), // electricity | bus_fuel | maintenance | supplies | other
+    description: text('description').notNull(),
+    amountMinorUnits: integer('amount_minor_units').notNull(),
+    expenseDate: date('expense_date').notNull(),
+    vendorName: text('vendor_name'),
+    invoiceRef: text('invoice_ref'),
+    recordedByUserId: text('recorded_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('school_expenses_date_category_idx').on(table.expenseDate, table.category)],
+);
+
+export const inventoryItems = pgTable(
+  'inventory_items',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    sku: text('sku').notNull(),
+    name: text('name').notNull(),
+    category: text('category').notNull(), // uniform | book | library_asset | sports_asset | lab_equipment
+    quantityInStock: integer('quantity_in_stock').notNull().default(0),
+    reorderLevel: integer('reorder_level').notNull().default(10),
+    unitCostMinorUnits: integer('unit_cost_minor_units').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('inventory_items_sku_uidx').on(table.sku),
+    index('inventory_items_category_idx').on(table.category),
+  ],
+);
+
+export const busRoutes = pgTable(
+  'bus_routes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    routeCode: text('route_code').notNull(),
+    routeName: text('route_name').notNull(),
+    vehicleNumber: text('vehicle_number').notNull(),
+    driverName: text('driver_name').notNull(),
+    driverPhone: text('driver_phone').notNull(),
+    stops: jsonb('stops')
+      .$type<Array<{ name: string; seq: number; lat: number; lng: number; etaMinutes: number }>>()
+      .notNull()
+      .default([]),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('bus_routes_code_uidx').on(table.routeCode)],
+);
+
+export const studentBusAssignments = pgTable(
+  'student_bus_assignments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    routeId: uuid('route_id')
+      .notNull()
+      .references(() => busRoutes.id, { onDelete: 'cascade' }),
+    pickupStopName: text('pickup_stop_name').notNull(),
+    dropStopName: text('drop_stop_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('student_bus_student_uidx').on(table.studentId),
+    index('student_bus_route_idx').on(table.routeId),
+  ],
+);
+
+export const busGpsPings = pgTable(
+  'bus_gps_pings',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    routeId: uuid('route_id')
+      .notNull()
+      .references(() => busRoutes.id, { onDelete: 'cascade' }),
+    latitude: doublePrecision('latitude').notNull(),
+    longitude: doublePrecision('longitude').notNull(),
+    speedKmh: doublePrecision('speed_kmh').notNull().default(0),
+    heading: doublePrecision('heading').notNull().default(0),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('bus_gps_route_recorded_idx').on(table.routeId, table.recordedAt)],
+);
+
+export const tenantSchema = {
+  schoolSettings,
+  tenantAuditLogs,
+  academicYears,
+  staffProfiles,
+  classes,
+  subjects,
+  subjectTeacherAssignments,
+  students,
+  timetableSlots,
+  announcements,
+  attendanceRecords,
+  parentBroadcasts,
+  behaviorRatings,
+  ptaAppointments,
+  exams,
+  examMarks,
+  doubtTickets,
+  syllabusTopics,
+  homeworkAssignments,
+  homeworkSubmissions,
+  studentBadges,
+  libraryBooks,
+  libraryLoans,
+  aiSmartNotes,
+  feeStructures,
+  studentFeeLedgers,
+  feePayments,
+  feeReminderLogs,
+  staffLeaveRequests,
+  payrollRuns,
+  schoolExpenses,
+  inventoryItems,
+  busRoutes,
+  studentBusAssignments,
+  busGpsPings,
+};
+
+export type TenantSchema = typeof tenantSchema;

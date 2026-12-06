@@ -1,0 +1,232 @@
+import {
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgSchema,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from 'drizzle-orm/pg-core';
+
+/**
+ * Platform-level schema (`saas_core`) shared across the SaaS control plane.
+ * Never holds school-private student/teacher/fee records — those live exclusively
+ * inside each school's isolated `tenant_<slug>` PostgreSQL schema.
+ */
+export const saasCore = pgSchema('saas_core');
+
+export const tenantStatusEnum = saasCore.enum('tenant_status', [
+  'provisioning',
+  'active',
+  'suspended',
+  'archived',
+]);
+
+export const planTierEnum = saasCore.enum('plan_tier', [
+  'basic',
+  'standard',
+  'premium',
+]);
+
+export const billingCycleEnum = saasCore.enum('billing_cycle', [
+  'monthly',
+  'yearly',
+]);
+
+export const subscriptionStatusEnum = saasCore.enum('subscription_status', [
+  'trialing',
+  'active',
+  'past_due',
+  'cancelled',
+]);
+
+export const userRoleEnum = saasCore.enum('user_role', [
+  'SUPER_ADMIN',
+  'SCHOOL_ADMIN',
+  'CLASS_TEACHER',
+  'SUBJECT_TEACHER',
+  'STUDENT',
+  'PARENT',
+]);
+
+export const tenants = saasCore.table(
+  'tenants',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    slug: text('slug').notNull(),
+    schemaName: text('schema_name').notNull(),
+    name: text('name').notNull(),
+    logoUrl: text('logo_url'),
+    customDomain: text('custom_domain'),
+    status: tenantStatusEnum('status').notNull().default('provisioning'),
+    planTier: planTierEnum('plan_tier').notNull().default('basic'),
+    timezone: text('timezone').notNull().default('Asia/Kolkata'),
+    locale: text('locale').notNull().default('en-IN'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('tenants_slug_uidx').on(table.slug),
+    uniqueIndex('tenants_schema_name_uidx').on(table.schemaName),
+    uniqueIndex('tenants_custom_domain_uidx').on(table.customDomain),
+    index('tenants_status_idx').on(table.status),
+  ],
+);
+
+export const subscriptions = saasCore.table(
+  'subscriptions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    planTier: planTierEnum('plan_tier').notNull().default('basic'),
+    billingCycle: billingCycleEnum('billing_cycle').notNull().default('monthly'),
+    status: subscriptionStatusEnum('status').notNull().default('trialing'),
+    amountMinorUnits: integer('amount_minor_units').notNull().default(0),
+    currency: text('currency').notNull().default('INR'),
+    currentPeriodStart: timestamp('current_period_start', { withTimezone: true }).notNull(),
+    currentPeriodEnd: timestamp('current_period_end', { withTimezone: true }).notNull(),
+    autoSuspendAt: timestamp('auto_suspend_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('subscriptions_tenant_id_idx').on(table.tenantId),
+    index('subscriptions_status_period_end_idx').on(table.status, table.currentPeriodEnd),
+  ],
+);
+
+export const tenantFeatureFlags = saasCore.table(
+  'tenant_feature_flags',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    featureKey: text('feature_key').notNull(),
+    enabled: boolean('enabled').notNull().default(false),
+    config: jsonb('config').$type<Record<string, unknown>>().notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('tenant_feature_flags_tenant_key_uidx').on(table.tenantId, table.featureKey),
+    index('tenant_feature_flags_tenant_id_idx').on(table.tenantId),
+  ],
+);
+
+export const globalAuditLogs = saasCore.table(
+  'global_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'set null' }),
+    actorId: text('actor_id'),
+    actorRole: text('actor_role'),
+    action: text('action').notNull(),
+    resource: text('resource').notNull(),
+    statusCode: integer('status_code').notNull(),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    requestId: text('request_id'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('global_audit_logs_created_at_idx').on(table.createdAt),
+    index('global_audit_logs_tenant_created_idx').on(table.tenantId, table.createdAt),
+    index('global_audit_logs_action_idx').on(table.action),
+  ],
+);
+
+export const authUsers = saasCore.table(
+  'auth_users',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    email: text('email').notNull(),
+    emailVerified: boolean('email_verified').notNull().default(false),
+    image: text('image'),
+    role: userRoleEnum('role').notNull().default('STUDENT'),
+    secondaryRoles: text('secondary_roles').array().notNull().default([]),
+    tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('auth_users_email_uidx').on(table.email),
+    index('auth_users_tenant_role_idx').on(table.tenantId, table.role),
+  ],
+);
+
+export const authSessions = saasCore.table(
+  'auth_sessions',
+  {
+    id: text('id').primaryKey(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    token: text('token').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+  },
+  (table) => [
+    uniqueIndex('auth_sessions_token_uidx').on(table.token),
+    index('auth_sessions_user_id_idx').on(table.userId),
+    index('auth_sessions_expires_at_idx').on(table.expiresAt),
+  ],
+);
+
+export const authAccounts = saasCore.table(
+  'auth_accounts',
+  {
+    id: text('id').primaryKey(),
+    accountId: text('account_id').notNull(),
+    providerId: text('provider_id').notNull(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+    accessToken: text('access_token'),
+    refreshToken: text('refresh_token'),
+    idToken: text('id_token'),
+    accessTokenExpiresAt: timestamp('access_token_expires_at', { withTimezone: true }),
+    refreshTokenExpiresAt: timestamp('refresh_token_expires_at', { withTimezone: true }),
+    scope: text('scope'),
+    password: text('password'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('auth_accounts_user_id_idx').on(table.userId),
+    uniqueIndex('auth_accounts_provider_account_uidx').on(table.providerId, table.accountId),
+  ],
+);
+
+export const authVerifications = saasCore.table(
+  'auth_verifications',
+  {
+    id: text('id').primaryKey(),
+    identifier: text('identifier').notNull(),
+    value: text('value').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('auth_verifications_identifier_idx').on(table.identifier),
+    index('auth_verifications_expires_at_idx').on(table.expiresAt),
+  ],
+);
+
+export type TenantRow = typeof tenants.$inferSelect;
+export type NewTenantRow = typeof tenants.$inferInsert;
+export type SubscriptionRow = typeof subscriptions.$inferSelect;
+export type TenantFeatureFlagRow = typeof tenantFeatureFlags.$inferSelect;
+export type GlobalAuditLogRow = typeof globalAuditLogs.$inferSelect;
+export type AuthUserRow = typeof authUsers.$inferSelect;
+export type AuthSessionRow = typeof authSessions.$inferSelect;
