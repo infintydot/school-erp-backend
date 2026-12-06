@@ -1,3 +1,4 @@
+import { Scalar } from '@scalar/hono-api-reference';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import {
@@ -9,6 +10,7 @@ import {
 import type { Env } from './config/env.js';
 import { checkDbHealth as defaultCheckDbHealth } from './db/client.js';
 import { PgTenantRepository, type TenantRepository } from './db/tenant/tenant-lookup.js';
+import { buildOpenApiSpec } from './docs/openapi.spec.js';
 import { attachSessionMiddleware } from './middleware/auth.js';
 import { globalErrorHandler, notFoundHandler } from './middleware/error-handler.js';
 import { createRateLimiter, type RateLimitStore } from './middleware/rate-limit.js';
@@ -112,6 +114,19 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
 
   // 4. Health checks (unthrottled for load balancers)
   app.route('/health', createHealthRoutes({ checkDbHealth }));
+
+  // 4b. Interactive OpenAPI 3.1 Docs via Scalar (enabled in development & test; disabled in production)
+  if (env.NODE_ENV !== 'production') {
+    app.get('/openapi.json', (c) => c.json(buildOpenApiSpec(env.BETTER_AUTH_URL), 200));
+    app.get(
+      '/docs',
+      Scalar({
+        url: '/openapi.json',
+        pageTitle: 'Smart School ERP — API Reference',
+        theme: 'kepler',
+      }),
+    );
+  }
 
   // 5. Strict Brute-Force Rate Limiting + Better Auth Endpoints (/api/auth/*)
   if (auth) {

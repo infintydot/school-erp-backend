@@ -1,5 +1,6 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
+import { openAPI } from 'better-auth/plugins';
 import type { Env } from '../config/env.js';
 import { getSaasDb, type SaasDb } from '../db/client.js';
 import {
@@ -47,6 +48,11 @@ export function createBetterAuth(env: Env, db: SaasDb = getSaasDb()) {
     baseURL: env.BETTER_AUTH_URL,
     basePath: '/api/auth',
     secret: env.BETTER_AUTH_SECRET,
+    plugins: [
+      openAPI({
+        disableDefaultReference: isProd,
+      }),
+    ],
     database: drizzleAdapter(db, {
       provider: 'pg',
       schema: {

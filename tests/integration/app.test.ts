@@ -213,4 +213,38 @@ describe('Smart School ERP Hono app (Phase 1)', () => {
 
     store.dispose();
   });
+
+  it('serves Scalar /docs and /openapi.json in non-production and hides them in production', async () => {
+    const store = new InMemoryRateLimitStore();
+    const devApp = createApp({
+      env: testEnv,
+      tenantRepository: createMockRepo(),
+      checkDbHealth: async () => ({ ok: true, latencyMs: 1 }),
+      rateLimitStore: store,
+      sessionResolver: emptySessionResolver,
+    });
+
+    const specRes = await devApp.request('/openapi.json');
+    expect(specRes.status).toBe(200);
+    const spec = (await specRes.json()) as { openapi: string; paths: Record<string, unknown> };
+    expect(spec.openapi).toBe('3.1.0');
+    expect(spec.paths['/api/v1/super-admin/tenants']).toBeDefined();
+
+    const docsRes = await devApp.request('/docs');
+    expect(docsRes.status).toBe(200);
+    const html = await docsRes.text();
+    expect(html.toLowerCase()).toContain('scalar');
+
+    const prodApp = createApp({
+      env: { ...testEnv, NODE_ENV: 'production' },
+      tenantRepository: createMockRepo(),
+      checkDbHealth: async () => ({ ok: true, latencyMs: 1 }),
+      rateLimitStore: store,
+      sessionResolver: emptySessionResolver,
+    });
+    expect((await prodApp.request('/docs')).status).toBe(404);
+    expect((await prodApp.request('/openapi.json')).status).toBe(404);
+
+    store.dispose();
+  });
 });
