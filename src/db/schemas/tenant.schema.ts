@@ -801,6 +801,54 @@ export const busGpsPings = pgTable(
   (table) => [index('bus_gps_route_recorded_idx').on(table.routeId, table.recordedAt)],
 );
 
+// --- Migration v6: Self-Service Onboarding Invites & Approval Queue ---
+
+export const onboardingInvites = pgTable(
+  'onboarding_invites',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    code: text('code').notNull(),
+    targetType: text('target_type').notNull(), // staff | student
+    label: text('label').notNull(),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    defaultRole: text('default_role'), // SCHOOL_ADMIN | CLASS_TEACHER | SUBJECT_TEACHER
+    maxUses: integer('max_uses'),
+    usedCount: integer('used_count').notNull().default(0),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    isActive: boolean('is_active').notNull().default(true),
+    createdByUserId: text('created_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('onboarding_invites_code_uidx').on(table.code),
+    index('onboarding_invites_type_active_idx').on(table.targetType, table.isActive),
+  ],
+);
+
+export const onboardingRequests = pgTable(
+  'onboarding_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    inviteId: uuid('invite_id').references(() => onboardingInvites.id, { onDelete: 'set null' }),
+    targetType: text('target_type').notNull(), // staff | student
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    status: text('status').notNull().default('pending'), // pending | approved | rejected
+    applicantName: text('applicant_name').notNull(),
+    applicantEmail: text('applicant_email'),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull().default({}),
+    passwordHash: text('password_hash'),
+    secondaryPasswordHash: text('secondary_password_hash'),
+    reviewedByUserId: text('reviewed_by_user_id'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    rejectionReason: text('rejection_reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('onboarding_requests_status_type_idx').on(table.status, table.targetType, table.createdAt),
+    index('onboarding_requests_class_idx').on(table.classId, table.status),
+  ],
+);
+
 export const tenantSchema = {
   schoolSettings,
   tenantAuditLogs,
@@ -837,6 +885,8 @@ export const tenantSchema = {
   busRoutes,
   studentBusAssignments,
   busGpsPings,
+  onboardingInvites,
+  onboardingRequests,
 };
 
 export type TenantSchema = typeof tenantSchema;

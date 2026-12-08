@@ -193,7 +193,7 @@ export interface PortalsService {
   listStudentDoubts(
     tenant: TenantContext,
     studentAuthUserId: string,
-  ): Promise<Array<typeof doubtTickets.$inferSelect>>;
+  ): Promise<Array<(typeof doubtTickets.$inferSelect) & { subjectName?: string }>>;
   getStudentGamification(
     tenant: TenantContext,
     studentAuthUserId: string,
@@ -217,7 +217,7 @@ export interface PortalsService {
   getStudentAiNotes(
     tenant: TenantContext,
     studentAuthUserId: string,
-  ): Promise<Array<typeof aiSmartNotes.$inferSelect>>;
+  ): Promise<Array<(typeof aiSmartNotes.$inferSelect) & { subjectName?: string }>>;
 
   // Tier 3D: Parent Portal
   listParentChildren(tenant: TenantContext, parentAuthUserId: string): Promise<ParentChildSummary[]>;
@@ -631,12 +631,20 @@ export class PgPortalsService implements PortalsService {
   async listStudentDoubts(tenant: TenantContext, studentAuthUserId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
-      return db
-        .select()
+      const rows = await db
+        .select({
+          ticket: doubtTickets,
+          subjectName: subjects.name,
+        })
         .from(doubtTickets)
+        .leftJoin(subjects, eq(doubtTickets.subjectId, subjects.id))
         .where(eq(doubtTickets.studentId, student.id))
         .orderBy(desc(doubtTickets.createdAt))
         .limit(50);
+      return rows.map((r) => ({
+        ...r.ticket,
+        subjectName: r.subjectName ?? undefined,
+      }));
     });
   }
 
@@ -709,12 +717,20 @@ export class PgPortalsService implements PortalsService {
   async getStudentAiNotes(tenant: TenantContext, studentAuthUserId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
-      return db
-        .select()
+      const rows = await db
+        .select({
+          note: aiSmartNotes,
+          subjectName: subjects.name,
+        })
         .from(aiSmartNotes)
+        .leftJoin(subjects, eq(aiSmartNotes.subjectId, subjects.id))
         .where(eq(aiSmartNotes.studentId, student.id))
         .orderBy(desc(aiSmartNotes.generatedAt))
         .limit(30);
+      return rows.map((r) => ({
+        ...r.note,
+        subjectName: r.subjectName ?? undefined,
+      }));
     });
   }
 

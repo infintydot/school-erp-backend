@@ -240,9 +240,29 @@ export class PgFinanceService implements FinanceService {
         return { assignedCount: 0 };
       }
 
+      // Idempotency guard: skip students who already have a ledger for this feeStructureId
+      const existingLedgers = await db
+        .select({ studentId: studentFeeLedgers.studentId })
+        .from(studentFeeLedgers)
+        .where(
+          and(
+            eq(studentFeeLedgers.feeStructureId, structure.id),
+            inArray(
+              studentFeeLedgers.studentId,
+              targetStudents.map((s) => s.id),
+            ),
+          ),
+        );
+      const alreadyAssigned = new Set(existingLedgers.map((l) => l.studentId));
+      const newTargets = targetStudents.filter((s) => !alreadyAssigned.has(s.id));
+
+      if (newTargets.length === 0) {
+        return { assignedCount: 0 };
+      }
+
       const status = computeLedgerStatus(structure.amountMinorUnits, 0, structure.dueDate);
       await db.insert(studentFeeLedgers).values(
-        targetStudents.map((s) => ({
+        newTargets.map((s) => ({
           studentId: s.id,
           feeStructureId: structure.id,
           category: structure.category,
@@ -254,7 +274,7 @@ export class PgFinanceService implements FinanceService {
         })),
       );
 
-      return { assignedCount: targetStudents.length };
+      return { assignedCount: newTargets.length };
     });
   }
 

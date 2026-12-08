@@ -35,8 +35,12 @@ export function createOperationsRoutes(service: OperationsService): Hono<AppEnv>
     requireRoles('SCHOOL_ADMIN', 'CLASS_TEACHER', 'SUBJECT_TEACHER'),
     async (c) => {
       const tenant = c.get('tenant')!;
+      const user = c.get('authUser')!;
       const body = createLeaveRequestSchema.parse(await c.req.json());
-      const created = await service.createLeaveRequest(tenant, body);
+      const created = await service.createLeaveRequest(tenant, body, {
+        userId: user.id,
+        effectiveRoles: user.effectiveRoles,
+      });
       return c.json(okResponse(created), 201);
     },
   );

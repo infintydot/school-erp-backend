@@ -8,6 +8,7 @@ import {
   parentBroadcasts,
   ptaAppointments,
   students,
+  subjects,
   syllabusTopics,
 } from '../../db/schemas/tenant.schema.js';
 import { withTenantDb } from '../../db/tenant/tenant-db.js';
@@ -128,7 +129,14 @@ export interface TeachersService {
   listPtaAppointments(
     tenant: TenantContext,
     filters: { classId?: string; status?: string },
-  ): Promise<Array<typeof ptaAppointments.$inferSelect>>;
+  ): Promise<
+    Array<
+      (typeof ptaAppointments.$inferSelect) & {
+        studentName?: string;
+        parentName?: string;
+      }
+    >
+  >;
   updatePtaAppointment(
     tenant: TenantContext,
     appointmentId: string,
@@ -155,7 +163,14 @@ export interface TeachersService {
   listDoubtQueue(
     tenant: TenantContext,
     query: ListDoubtsQuery,
-  ): Promise<Array<typeof doubtTickets.$inferSelect>>;
+  ): Promise<
+    Array<
+      (typeof doubtTickets.$inferSelect) & {
+        studentName?: string;
+        subjectName?: string;
+      }
+    >
+  >;
   resolveDoubtTicket(
     tenant: TenantContext,
     ticketId: string,
@@ -319,15 +334,25 @@ export class PgTeachersService implements TeachersService {
     tenant: TenantContext,
     filters: { classId?: string; status?: string },
   ) {
-    return withTenantDb(tenant.schemaName, (db) => {
+    return withTenantDb(tenant.schemaName, async (db) => {
       const conditions = [];
       if (filters.classId) conditions.push(eq(ptaAppointments.classId, filters.classId));
       if (filters.status) conditions.push(eq(ptaAppointments.status, filters.status));
-      return db
-        .select()
+      const rows = await db
+        .select({
+          appointment: ptaAppointments,
+          studentName: students.fullName,
+          parentName: students.parentName,
+        })
         .from(ptaAppointments)
+        .leftJoin(students, eq(ptaAppointments.studentId, students.id))
         .where(conditions.length > 0 ? and(...conditions) : undefined)
         .orderBy(asc(ptaAppointments.scheduledStart));
+      return rows.map((r) => ({
+        ...r.appointment,
+        studentName: r.studentName ?? undefined,
+        parentName: r.parentName ?? undefined,
+      }));
     });
   }
 
@@ -532,17 +557,28 @@ export class PgTeachersService implements TeachersService {
   }
 
   async listDoubtQueue(tenant: TenantContext, query: ListDoubtsQuery) {
-    return withTenantDb(tenant.schemaName, (db) => {
+    return withTenantDb(tenant.schemaName, async (db) => {
       const conditions = [];
       if (query.subjectId) conditions.push(eq(doubtTickets.subjectId, query.subjectId));
       if (query.classId) conditions.push(eq(doubtTickets.classId, query.classId));
       if (query.status) conditions.push(eq(doubtTickets.status, query.status));
-      return db
-        .select()
+      const rows = await db
+        .select({
+          ticket: doubtTickets,
+          studentName: students.fullName,
+          subjectName: subjects.name,
+        })
         .from(doubtTickets)
+        .leftJoin(students, eq(doubtTickets.studentId, students.id))
+        .leftJoin(subjects, eq(doubtTickets.subjectId, subjects.id))
         .where(conditions.length > 0 ? and(...conditions) : undefined)
         .orderBy(asc(doubtTickets.status), desc(doubtTickets.createdAt))
         .limit(100);
+      return rows.map((r) => ({
+        ...r.ticket,
+        studentName: r.studentName ?? undefined,
+        subjectName: r.subjectName ?? undefined,
+      }));
     });
   }
 

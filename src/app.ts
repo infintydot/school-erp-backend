@@ -21,6 +21,10 @@ import {
   type FinanceService,
 } from './modules/finance/finance.service.js';
 import {
+  PgOnboardingService,
+  type OnboardingService,
+} from './modules/onboarding/onboarding.service.js';
+import {
   PgOperationsService,
   type OperationsService,
 } from './modules/operations/operations.service.js';
@@ -53,6 +57,7 @@ export interface CreateAppDeps {
   portalsService?: PortalsService;
   financeService?: FinanceService;
   operationsService?: OperationsService;
+  onboardingService?: OnboardingService;
   checkDbHealth?: () => Promise<{ ok: boolean; latencyMs: number }>;
   rateLimitStore?: RateLimitStore;
   auth?: BetterAuthInstance;
@@ -75,6 +80,8 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
   const portalsService = deps.portalsService ?? new PgPortalsService();
   const financeService = deps.financeService ?? new PgFinanceService();
   const operationsService = deps.operationsService ?? new PgOperationsService();
+  const onboardingService =
+    deps.onboardingService ?? new PgOnboardingService(schoolMasterService);
   const checkDbHealth = deps.checkDbHealth ?? defaultCheckDbHealth;
   const auth = deps.auth ?? (deps.sessionResolver ? undefined : createBetterAuth(env));
   const sessionResolver =
@@ -166,6 +173,7 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       portalsService,
       financeService,
       operationsService,
+      onboardingService,
       paymentWebhookSecret: env.PAYMENT_WEBHOOK_SECRET,
       baseDomain: env.APP_BASE_DOMAIN,
     }),

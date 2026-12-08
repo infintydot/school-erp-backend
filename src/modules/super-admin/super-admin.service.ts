@@ -91,6 +91,9 @@ export interface PlatformOverview {
     pastDue: number;
     expiringWithin7Days: number;
   };
+  revenue?: {
+    monthlyRecurringMinorUnits: number;
+  };
   security: {
     unauthorizedAttemptsLast24h: number;
   };
@@ -223,7 +226,7 @@ export class PgSuperAdminService implements SuperAdminService {
     const in7Days = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const last24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-    const [tenantCounts, pastDueRes, expiringRes, securityRes] = await Promise.all([
+    const [tenantCounts, pastDueRes, expiringRes, securityRes, activeSubs] = await Promise.all([
       db
         .select({
           status: tenants.status,
@@ -254,6 +257,13 @@ export class PgSuperAdminService implements SuperAdminService {
             or(eq(globalAuditLogs.statusCode, 401), eq(globalAuditLogs.statusCode, 403)),
           ),
         ),
+      db
+        .select({
+          billingCycle: subscriptions.billingCycle,
+          amountMinorUnits: subscriptions.amountMinorUnits,
+        })
+        .from(subscriptions)
+        .where(eq(subscriptions.status, 'active')),
     ]);
 
     const byStatus: Record<string, number> = {};
@@ -262,6 +272,14 @@ export class PgSuperAdminService implements SuperAdminService {
       byStatus[row.status] = Number(row.total);
       totalTenants += Number(row.total);
     }
+
+    const monthlyRecurringMinorUnits = activeSubs.reduce((sum, s) => {
+      const monthly =
+        s.billingCycle === 'yearly'
+          ? Math.round(s.amountMinorUnits / 12)
+          : s.amountMinorUnits;
+      return sum + monthly;
+    }, 0);
 
     return {
       tenants: {
@@ -273,6 +291,9 @@ export class PgSuperAdminService implements SuperAdminService {
       subscriptions: {
         pastDue: Number(pastDueRes[0]?.total ?? 0),
         expiringWithin7Days: Number(expiringRes[0]?.total ?? 0),
+      },
+      revenue: {
+        monthlyRecurringMinorUnits,
       },
       security: {
         unauthorizedAttemptsLast24h: Number(securityRes[0]?.total ?? 0),
@@ -412,84 +433,101 @@ export class PgSuperAdminService implements SuperAdminService {
       throw new Error('Failed to insert tenant record');
     }
 
-    // 3. Provision isolated Neon PostgreSQL schema (`tenant_<slug>`) + baseline tables
-    await provisionTenantSchema({
-      schemaName,
-      schoolName: input.name,
-      contactEmail: input.adminEmail,
-      academicYearCurrent: input.academicYearCurrent,
-    });
-
-    // 4. Compute & insert initial feature flags
-    const defaultBundle = DEFAULT_PLAN_FEATURES[input.planTier];
+    // 3. Provision isolated Neon PostgreSQL schema (`tenant_<slug>`) + baseline tables,
+    //    and atomically persist flags, subscription, admin user, and activate tenant.
+    //    If any step fails, clean up the partial `provisioning` tenant row so slug retry works.
+    let createdSub: SubscriptionRow | undefined;
+    let activatedTenant: TenantRow | undefined;
     const resolvedFeatures: Record<string, boolean> = {};
-    const flagValues = SAAS_FEATURE_KEYS.map((key: SaasFeatureKey) => {
-      const enabled = input.featureOverrides?.[key] ?? defaultBundle[key];
-      resolvedFeatures[key] = enabled;
-      return {
-        tenantId: createdTenant.id,
-        featureKey: key,
-        enabled,
-      };
-    });
-
-    // 5. Compute initial subscription period
-    const periodStart = new Date();
-    const durationDays = input.billingCycle === 'yearly' ? 365 : 30;
-    const periodEnd = new Date(periodStart.getTime() + durationDays * 24 * 60 * 60 * 1000);
-
-    // 6. Prepare initial SCHOOL_ADMIN credentials (Better Auth compatible scrypt hash)
     const generatedPassword = input.adminPassword ? undefined : generateTempPassword();
-    const rawPassword = input.adminPassword ?? generatedPassword!;
-    const passwordHash = await hashPassword(rawPassword);
     const adminUserId = crypto.randomUUID();
-    const accountId = crypto.randomUUID();
 
-    // 7. Persist flags, subscription, admin user, and activate tenant atomically
-    const [createdSub, activatedTenant] = await db.transaction(async (tx) => {
-      await tx.insert(tenantFeatureFlags).values(flagValues);
+    try {
+      await provisionTenantSchema({
+        schemaName,
+        schoolName: input.name,
+        contactEmail: input.adminEmail,
+        academicYearCurrent: input.academicYearCurrent,
+      });
 
-      const [sub] = await tx
-        .insert(subscriptions)
-        .values({
+      // 4. Compute & insert initial feature flags
+      const defaultBundle = DEFAULT_PLAN_FEATURES[input.planTier];
+      const flagValues = SAAS_FEATURE_KEYS.map((key: SaasFeatureKey) => {
+        const enabled = input.featureOverrides?.[key] ?? defaultBundle[key];
+        resolvedFeatures[key] = enabled;
+        return {
           tenantId: createdTenant.id,
-          planTier: input.planTier,
-          billingCycle: input.billingCycle,
-          status: input.amountMinorUnits > 0 ? 'active' : 'trialing',
-          amountMinorUnits: input.amountMinorUnits,
-          currency: input.currency.toUpperCase(),
-          currentPeriodStart: periodStart,
-          currentPeriodEnd: periodEnd,
-        })
-        .returning();
-
-      await tx.insert(authUsers).values({
-        id: adminUserId,
-        name: input.adminName,
-        email: input.adminEmail,
-        emailVerified: true,
-        role: 'SCHOOL_ADMIN',
-        secondaryRoles: [],
-        tenantId: createdTenant.id,
-        isActive: true,
+          featureKey: key,
+          enabled,
+        };
       });
 
-      await tx.insert(authAccounts).values({
-        id: accountId,
-        accountId: adminUserId,
-        providerId: 'credential',
-        userId: adminUserId,
-        password: passwordHash,
+      // 5. Compute initial subscription period
+      const periodStart = new Date();
+      const durationDays = input.billingCycle === 'yearly' ? 365 : 30;
+      const periodEnd = new Date(periodStart.getTime() + durationDays * 24 * 60 * 60 * 1000);
+
+      // 6. Prepare initial SCHOOL_ADMIN credentials (Better Auth compatible scrypt hash)
+      const rawPassword = input.adminPassword ?? generatedPassword!;
+      const passwordHash = await hashPassword(rawPassword);
+      const accountId = crypto.randomUUID();
+
+      // 7. Persist flags, subscription, admin user, and activate tenant atomically
+      const [sub, updated] = await db.transaction(async (tx) => {
+        await tx.insert(tenantFeatureFlags).values(flagValues);
+
+        const [insertedSub] = await tx
+          .insert(subscriptions)
+          .values({
+            tenantId: createdTenant.id,
+            planTier: input.planTier,
+            billingCycle: input.billingCycle,
+            status: input.amountMinorUnits > 0 ? 'active' : 'trialing',
+            amountMinorUnits: input.amountMinorUnits,
+            currency: input.currency.toUpperCase(),
+            currentPeriodStart: periodStart,
+            currentPeriodEnd: periodEnd,
+          })
+          .returning();
+
+        await tx.insert(authUsers).values({
+          id: adminUserId,
+          name: input.adminName,
+          email: input.adminEmail,
+          emailVerified: true,
+          role: 'SCHOOL_ADMIN',
+          secondaryRoles: [],
+          tenantId: createdTenant.id,
+          isActive: true,
+        });
+
+        await tx.insert(authAccounts).values({
+          id: accountId,
+          accountId: adminUserId,
+          providerId: 'credential',
+          userId: adminUserId,
+          password: passwordHash,
+        });
+
+        const [activated] = await tx
+          .update(tenants)
+          .set({ status: 'active', updatedAt: new Date() })
+          .where(eq(tenants.id, createdTenant.id))
+          .returning();
+
+        return [insertedSub, activated] as const;
       });
-
-      const [updated] = await tx
-        .update(tenants)
-        .set({ status: 'active', updatedAt: new Date() })
-        .where(eq(tenants.id, createdTenant.id))
-        .returning();
-
-      return [sub, updated] as const;
-    });
+      createdSub = sub;
+      activatedTenant = updated;
+    } catch (err) {
+      // Compensating cleanup: remove partial tenant record stuck in `provisioning`
+      try {
+        await db.delete(tenants).where(eq(tenants.id, createdTenant.id));
+      } catch {
+        // Best-effort cleanup; surface original error
+      }
+      throw err;
+    }
 
     this.tenantCacheInvalidator?.(slug, input.customDomain);
 

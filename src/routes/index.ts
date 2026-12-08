@@ -7,6 +7,8 @@ import {
   createParentFeeRoutes,
 } from '../modules/finance/finance.routes.js';
 import type { FinanceService } from '../modules/finance/finance.service.js';
+import { createOnboardingRoutes } from '../modules/onboarding/onboarding.routes.js';
+import type { OnboardingService } from '../modules/onboarding/onboarding.service.js';
 import {
   createOperationsRoutes,
   createParentBusRoutes,
@@ -36,6 +38,7 @@ export interface ApiV1Deps {
   portalsService: PortalsService;
   financeService: FinanceService;
   operationsService: OperationsService;
+  onboardingService: OnboardingService;
   paymentWebhookSecret: string;
   baseDomain: string;
 }
@@ -64,6 +67,9 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
     '/fees/webhooks',
     createFinanceWebhookRoutes(deps.financeService, deps.paymentWebhookSecret),
   );
+
+  // Self-Service Onboarding Invites (Public /invites/:code & /register/:code + Authenticated Approvals & CSV Bulk Import)
+  tenantScoped.route('/onboarding', createOnboardingRoutes(deps.onboardingService));
 
   // Tier 2A: School Master Data & Academic Core
   tenantScoped.route('/', createSchoolMasterRoutes(deps.schoolMasterService));

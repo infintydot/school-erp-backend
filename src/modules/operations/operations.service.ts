@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { asc, desc, eq, sql } from 'drizzle-orm';
+import type { Role } from '../../auth/roles.js';
 import {
   busGpsPings,
   busRoutes,
@@ -7,6 +8,7 @@ import {
   payrollRuns,
   schoolExpenses,
   staffLeaveRequests,
+  staffProfiles,
   studentBusAssignments,
   students,
 } from '../../db/schemas/tenant.schema.js';
@@ -51,6 +53,7 @@ export interface OperationsService {
   createLeaveRequest(
     tenant: TenantContext,
     input: CreateLeaveRequestInput,
+    actor?: { userId: string; effectiveRoles: readonly Role[] },
   ): Promise<typeof staffLeaveRequests.$inferSelect>;
   listLeaveRequests(
     tenant: TenantContext,
@@ -151,11 +154,27 @@ function generatePayslipNumber(payMonth: string): string {
 export class PgOperationsService implements OperationsService {
   // --- Staff HR & Payroll ---
 
-  async createLeaveRequest(tenant: TenantContext, input: CreateLeaveRequestInput) {
+  async createLeaveRequest(
+    tenant: TenantContext,
+    input: CreateLeaveRequestInput,
+    actor?: { userId: string; effectiveRoles: readonly Role[] },
+  ) {
     if (input.endDate < input.startDate) {
       throw new BadRequestError('endDate cannot be before startDate');
     }
     return withTenantDb(tenant.schemaName, async (db) => {
+      if (actor && !actor.effectiveRoles.includes('SCHOOL_ADMIN')) {
+        const [profile] = await db
+          .select({ id: staffProfiles.id, authUserId: staffProfiles.authUserId })
+          .from(staffProfiles)
+          .where(eq(staffProfiles.id, input.staffId))
+          .limit(1);
+
+        if (!profile || profile.authUserId !== actor.userId) {
+          throw new ForbiddenError('You can only submit leave requests for your own staff profile');
+        }
+      }
+
       const [created] = await db
         .insert(staffLeaveRequests)
         .values({

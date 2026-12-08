@@ -581,6 +581,51 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
         ON bus_gps_pings (route_id, recorded_at);
     `,
   },
+  {
+    version: 6,
+    name: '0006_self_service_onboarding_invites',
+    sql: `
+      CREATE TABLE IF NOT EXISTS onboarding_invites (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        code TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        label TEXT NOT NULL,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        default_role TEXT,
+        max_uses INTEGER,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        expires_at TIMESTAMPTZ,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS onboarding_invites_code_uidx
+        ON onboarding_invites (code);
+      CREATE INDEX IF NOT EXISTS onboarding_invites_type_active_idx
+        ON onboarding_invites (target_type, is_active);
+
+      CREATE TABLE IF NOT EXISTS onboarding_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        invite_id UUID REFERENCES onboarding_invites(id) ON DELETE SET NULL,
+        target_type TEXT NOT NULL,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        applicant_name TEXT NOT NULL,
+        applicant_email TEXT,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        password_hash TEXT,
+        secondary_password_hash TEXT,
+        reviewed_by_user_id TEXT,
+        reviewed_at TIMESTAMPTZ,
+        rejection_reason TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS onboarding_requests_status_type_idx
+        ON onboarding_requests (status, target_type, created_at);
+      CREATE INDEX IF NOT EXISTS onboarding_requests_class_idx
+        ON onboarding_requests (class_id, status);
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {

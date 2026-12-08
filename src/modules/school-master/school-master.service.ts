@@ -1,14 +1,16 @@
 import crypto from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
-import { and, asc, count, desc, eq, ilike, inArray, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import type { Role } from '../../auth/roles.js';
 import { getSaasDb, type SaasDb } from '../../db/client.js';
 import { authAccounts, authUsers } from '../../db/schemas/saas.schema.js';
 import {
   academicYears,
   announcements,
+  attendanceRecords,
   classes,
   staffProfiles,
+  studentFeeLedgers,
   students,
   subjects,
   subjectTeacherAssignments,
@@ -35,6 +37,18 @@ export interface SchoolDashboardSummary {
   staff: { total: number; active: number };
   classes: { total: number };
   subjects: { total: number };
+  attendanceToday?: {
+    present: number;
+    absent: number;
+    late: number;
+    excused: number;
+    markedPercentage: number;
+  };
+  financeSummary?: {
+    totalBilledMinorUnits: number;
+    totalCollectedMinorUnits: number;
+    pendingDuesMinorUnits: number;
+  };
   recentAnnouncements: Array<{
     id: string;
     title: string;
@@ -185,6 +199,7 @@ export class PgSchoolMasterService implements SchoolMasterService {
 
   async getDashboard(tenant: TenantContext): Promise<SchoolDashboardSummary> {
     return withTenantDb(tenant.schemaName, async (db) => {
+      const today = new Date().toISOString().slice(0, 10);
       const [
         totalStudentsRes,
         activeStudentsRes,
@@ -193,6 +208,8 @@ export class PgSchoolMasterService implements SchoolMasterService {
         classesRes,
         subjectsRes,
         recentNotices,
+        todayAttRows,
+        feeTotalsRes,
       ] = await Promise.all([
         db.select({ total: count() }).from(students),
         db.select({ total: count() }).from(students).where(eq(students.status, 'active')),
@@ -211,12 +228,47 @@ export class PgSchoolMasterService implements SchoolMasterService {
           .from(announcements)
           .orderBy(desc(announcements.publishedAt))
           .limit(5),
+        db
+          .select({
+            status: attendanceRecords.status,
+            total: count(),
+          })
+          .from(attendanceRecords)
+          .where(eq(attendanceRecords.attendanceDate, today))
+          .groupBy(attendanceRecords.status),
+        db
+          .select({
+            totalBilled: sql<string>`COALESCE(SUM(${studentFeeLedgers.amountDueMinorUnits}), 0)`,
+            totalCollected: sql<string>`COALESCE(SUM(${studentFeeLedgers.amountPaidMinorUnits}), 0)`,
+          })
+          .from(studentFeeLedgers),
       ]);
+
+      const activeStudentsCount = Number(activeStudentsRes[0]?.total ?? 0);
+      const attByStatus: Record<string, number> = {};
+      let totalMarkedToday = 0;
+      for (const row of todayAttRows) {
+        const n = Number(row.total);
+        attByStatus[row.status] = n;
+        totalMarkedToday += n;
+      }
+
+      const present = attByStatus['present'] ?? 0;
+      const absent = attByStatus['absent'] ?? 0;
+      const late = attByStatus['late'] ?? 0;
+      const excused = attByStatus['excused'] ?? 0;
+      const markedPercentage =
+        activeStudentsCount > 0
+          ? Math.min(100, Math.round((totalMarkedToday / activeStudentsCount) * 10000) / 100)
+          : 0;
+
+      const totalBilledMinorUnits = Number(feeTotalsRes[0]?.totalBilled ?? 0);
+      const totalCollectedMinorUnits = Number(feeTotalsRes[0]?.totalCollected ?? 0);
 
       return {
         students: {
           total: Number(totalStudentsRes[0]?.total ?? 0),
-          active: Number(activeStudentsRes[0]?.total ?? 0),
+          active: activeStudentsCount,
         },
         staff: {
           total: Number(totalStaffRes[0]?.total ?? 0),
@@ -224,6 +276,18 @@ export class PgSchoolMasterService implements SchoolMasterService {
         },
         classes: { total: Number(classesRes[0]?.total ?? 0) },
         subjects: { total: Number(subjectsRes[0]?.total ?? 0) },
+        attendanceToday: {
+          present,
+          absent,
+          late,
+          excused,
+          markedPercentage,
+        },
+        financeSummary: {
+          totalBilledMinorUnits,
+          totalCollectedMinorUnits,
+          pendingDuesMinorUnits: Math.max(0, totalBilledMinorUnits - totalCollectedMinorUnits),
+        },
         recentAnnouncements: recentNotices.map((n) => ({
           ...n,
           publishedAt: n.publishedAt.toISOString(),
@@ -481,6 +545,9 @@ export class PgSchoolMasterService implements SchoolMasterService {
 
       return { staff, credential };
     } catch (err) {
+      if (authUserId) {
+        await this.cleanupOrphanedAuthUsers([authUserId]);
+      }
       mapPgUniqueError(err, 'Staff with this employee code or email already exists');
     }
   }
@@ -544,48 +611,56 @@ export class PgSchoolMasterService implements SchoolMasterService {
 
   async createStudent(tenant: TenantContext, input: CreateStudentInput) {
     const credentials: ProvisionedCredential[] = [];
+    const newlyCreatedAuthUserIds: string[] = [];
     let studentAuthUserId: string | null = null;
     let parentAuthUserId: string | null = null;
 
-    if (input.createStudentLogin) {
-      if (!input.studentEmail) {
-        throw new BadRequestError('studentEmail is required when createStudentLogin is true');
-      }
-      const res = await this.provisionTenantAuthUser({
-        tenantId: tenant.id,
-        name: input.fullName,
-        email: input.studentEmail,
-        role: 'STUDENT',
-        secondaryRoles: [],
-      });
-      studentAuthUserId = res.userId;
-      credentials.push({
-        email: input.studentEmail,
-        role: 'STUDENT',
-        temporaryPassword: res.rawPassword,
-      });
-    }
-
-    if (input.createParentLogin) {
-      if (!input.parentEmail) {
-        throw new BadRequestError('parentEmail is required when createParentLogin is true');
-      }
-      const res = await this.provisionTenantAuthUser({
-        tenantId: tenant.id,
-        name: input.parentName,
-        email: input.parentEmail,
-        role: 'PARENT',
-        secondaryRoles: [],
-      });
-      parentAuthUserId = res.userId;
-      credentials.push({
-        email: input.parentEmail,
-        role: 'PARENT',
-        temporaryPassword: res.rawPassword,
-      });
-    }
-
     try {
+      if (input.createStudentLogin) {
+        if (!input.studentEmail) {
+          throw new BadRequestError('studentEmail is required when createStudentLogin is true');
+        }
+        const res = await this.provisionTenantAuthUser({
+          tenantId: tenant.id,
+          name: input.fullName,
+          email: input.studentEmail,
+          role: 'STUDENT',
+          secondaryRoles: [],
+          password: input.studentPassword,
+        });
+        studentAuthUserId = res.userId;
+        newlyCreatedAuthUserIds.push(res.userId);
+        credentials.push({
+          email: input.studentEmail,
+          role: 'STUDENT',
+          temporaryPassword: res.rawPassword,
+        });
+      }
+
+      if (input.createParentLogin) {
+        if (!input.parentEmail) {
+          throw new BadRequestError('parentEmail is required when createParentLogin is true');
+        }
+        const res = await this.provisionTenantAuthUser({
+          tenantId: tenant.id,
+          name: input.parentName,
+          email: input.parentEmail,
+          role: 'PARENT',
+          secondaryRoles: [],
+          password: input.parentPassword,
+          reuseExistingParentInTenant: true,
+        });
+        parentAuthUserId = res.userId;
+        if (res.created) {
+          newlyCreatedAuthUserIds.push(res.userId);
+          credentials.push({
+            email: input.parentEmail,
+            role: 'PARENT',
+            temporaryPassword: res.rawPassword,
+          });
+        }
+      }
+
       const student = await withTenantDb(tenant.schemaName, async (db) => {
         const [created] = await db
           .insert(students)
@@ -611,6 +686,9 @@ export class PgSchoolMasterService implements SchoolMasterService {
 
       return { student, credentials };
     } catch (err) {
+      if (newlyCreatedAuthUserIds.length > 0) {
+        await this.cleanupOrphanedAuthUsers(newlyCreatedAuthUserIds);
+      }
       mapPgUniqueError(err, `Student with admission number '${input.admissionNumber}' already exists`);
     }
   }
@@ -709,15 +787,28 @@ export class PgSchoolMasterService implements SchoolMasterService {
     role: Role;
     secondaryRoles: Role[];
     password?: string;
-  }): Promise<{ userId: string; rawPassword: string }> {
+    reuseExistingParentInTenant?: boolean;
+  }): Promise<{ userId: string; rawPassword: string; created: boolean }> {
     const saasDb = this.saasDbProvider();
     const existing = await saasDb
-      .select({ id: authUsers.id })
+      .select({
+        id: authUsers.id,
+        tenantId: authUsers.tenantId,
+        role: authUsers.role,
+      })
       .from(authUsers)
       .where(eq(authUsers.email, params.email))
       .limit(1);
 
     if (existing[0]) {
+      if (
+        params.reuseExistingParentInTenant &&
+        params.role === 'PARENT' &&
+        existing[0].tenantId === params.tenantId &&
+        existing[0].role === 'PARENT'
+      ) {
+        return { userId: existing[0].id, rawPassword: '', created: false };
+      }
       throw new ConflictError(`An account with email '${params.email}' already exists`);
     }
 
@@ -746,6 +837,16 @@ export class PgSchoolMasterService implements SchoolMasterService {
       });
     });
 
-    return { userId, rawPassword };
+    return { userId, rawPassword, created: true };
+  }
+
+  private async cleanupOrphanedAuthUsers(userIds: string[]): Promise<void> {
+    if (userIds.length === 0) return;
+    try {
+      const saasDb = this.saasDbProvider();
+      await saasDb.delete(authUsers).where(inArray(authUsers.id, userIds));
+    } catch {
+      // Best-effort compensating rollback; preserve original error
+    }
   }
 }

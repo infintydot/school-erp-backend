@@ -95,6 +95,8 @@ export const createStudentSchema = z.object({
   parentEmail: z.string().trim().email().toLowerCase().nullable().optional(),
   address: z.string().trim().max(400).nullable().optional(),
   studentEmail: z.string().trim().email().toLowerCase().optional(),
+  studentPassword: z.string().min(8).max(128).optional(),
+  parentPassword: z.string().min(8).max(128).optional(),
   createStudentLogin: z.boolean().default(false),
   createParentLogin: z.boolean().default(false),
 });
