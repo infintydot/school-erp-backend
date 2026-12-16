@@ -127,6 +127,7 @@ export interface OnboardingService {
     inviteId: string,
     actor: OnboardingActor,
   ): Promise<SerializedInvite>;
+  deleteInvite(tenant: TenantContext, inviteId: string): Promise<{ deleted: true; id: string }>;
   getPublicInvite(tenant: TenantContext, code: string): Promise<PublicInviteInfo>;
   registerViaInvite(
     tenant: TenantContext,
@@ -186,7 +187,8 @@ export class PgOnboardingService implements OnboardingService {
     input: CreateInviteInput,
     actor: OnboardingActor,
   ): Promise<SerializedInvite> {
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    const isAdmin =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') || actor.effectiveRoles.includes('SUB_ADMIN');
     if (input.targetType === 'staff' && !isAdmin) {
       throw new ForbiddenError('Only School Admins can generate staff invite links');
     }
@@ -229,7 +231,8 @@ export class PgOnboardingService implements OnboardingService {
   }
 
   async listInvites(tenant: TenantContext, actor: OnboardingActor): Promise<SerializedInvite[]> {
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    const isAdmin =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') || actor.effectiveRoles.includes('SUB_ADMIN');
 
     return withTenantDb(tenant.schemaName, async (db) => {
       const rows = await db
@@ -258,7 +261,8 @@ export class PgOnboardingService implements OnboardingService {
     inviteId: string,
     actor: OnboardingActor,
   ): Promise<SerializedInvite> {
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    const isAdmin =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') || actor.effectiveRoles.includes('SUB_ADMIN');
 
     return withTenantDb(tenant.schemaName, async (db) => {
       const [existing] = await db
@@ -279,6 +283,17 @@ export class PgOnboardingService implements OnboardingService {
         .returning();
 
       return this.serializeInvite(updated!, null);
+    });
+  }
+
+  async deleteInvite(tenant: TenantContext, inviteId: string) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [deleted] = await db
+        .delete(onboardingInvites)
+        .where(eq(onboardingInvites.id, inviteId))
+        .returning({ id: onboardingInvites.id });
+      if (!deleted) throw new NotFoundError('Invite link not found');
+      return { deleted: true as const, id: deleted.id };
     });
   }
 
@@ -422,7 +437,8 @@ export class PgOnboardingService implements OnboardingService {
     query: ListRequestsQuery,
     actor: OnboardingActor,
   ): Promise<SerializedOnboardingRequest[]> {
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    const isAdmin =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') || actor.effectiveRoles.includes('SUB_ADMIN');
     if (!isAdmin && query.targetType === 'staff') {
       throw new ForbiddenError('Only School Admins can review staff onboarding requests');
     }
@@ -464,7 +480,8 @@ export class PgOnboardingService implements OnboardingService {
     input: ReviewOnboardingRequestInput,
     actor: OnboardingActor,
   ): Promise<SerializedOnboardingRequest> {
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    const isAdmin =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') || actor.effectiveRoles.includes('SUB_ADMIN');
 
     const reqRow = await withTenantDb(tenant.schemaName, async (db) => {
       const [row] = await db
@@ -526,22 +543,35 @@ export class PgOnboardingService implements OnboardingService {
         });
         newlyCreatedAuthIds.push(authUserId);
 
+        const finalClassId = input.classId !== undefined ? input.classId : reqRow.classId;
+
         return await withTenantDb(tenant.schemaName, async (db) => {
-          await db.insert(staffProfiles).values({
-            authUserId,
-            employeeCode,
-            fullName,
-            email,
-            phone: typeof p.phone === 'string' ? p.phone : null,
-            designation: typeof p.designation === 'string' ? p.designation : 'Teacher',
-            primaryRole,
-            qualification: typeof p.qualification === 'string' ? p.qualification : null,
-          });
+          const [createdStaff] = await db
+            .insert(staffProfiles)
+            .values({
+              authUserId,
+              employeeCode,
+              fullName,
+              email,
+              phone: typeof p.phone === 'string' ? p.phone : null,
+              designation: typeof p.designation === 'string' ? p.designation : 'Teacher',
+              primaryRole,
+              qualification: typeof p.qualification === 'string' ? p.qualification : null,
+            })
+            .returning({ id: staffProfiles.id });
+
+          if (primaryRole === 'CLASS_TEACHER' && finalClassId && createdStaff) {
+            await db
+              .update(classes)
+              .set({ classTeacherStaffId: createdStaff.id, updatedAt: new Date() })
+              .where(eq(classes.id, finalClassId));
+          }
 
           const [updated] = await db
             .update(onboardingRequests)
             .set({
               status: 'approved',
+              classId: finalClassId,
               reviewedByUserId: actor.userId,
               reviewedAt: new Date(),
               passwordHash: null,

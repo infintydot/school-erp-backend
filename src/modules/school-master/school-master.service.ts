@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
-import { and, asc, count, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
-import type { Role } from '../../auth/roles.js';
+import { and, asc, count, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
+import { hasPermission, type DepartmentKey, type Role } from '../../auth/roles.js';
 import { getSaasDb, type SaasDb } from '../../db/client.js';
 import { authAccounts, authUsers } from '../../db/schemas/saas.schema.js';
 import {
@@ -9,6 +9,9 @@ import {
   announcements,
   attendanceRecords,
   classes,
+  homeworkAssignments,
+  homeworkSubmissions,
+  staffDocuments,
   staffProfiles,
   studentFeeLedgers,
   students,
@@ -18,7 +21,9 @@ import {
 } from '../../db/schemas/tenant.schema.js';
 import { withTenantDb } from '../../db/tenant/tenant-db.js';
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
-import { BadRequestError, ConflictError, NotFoundError } from '../../lib/errors.js';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
+import type { ObjectStorageService } from '../../lib/storage.js';
+import { collectHomeworkFileKeys } from '../homework/homework.service.js';
 import type {
   AssignSubjectTeacherInput,
   CreateAcademicYearInput,
@@ -29,6 +34,7 @@ import type {
   CreateSubjectInput,
   ListStudentsQuery,
   ReplaceTimetableInput,
+  UpdateStaffPermissionsInput,
   UpdateStudentInput,
 } from './school-master.schemas.js';
 
@@ -64,6 +70,13 @@ export interface ProvisionedCredential {
   temporaryPassword: string;
 }
 
+export interface SchoolMasterActor {
+  userId: string;
+  role: Role;
+  effectiveRoles: readonly Role[];
+  departmentPermissions?: readonly string[];
+}
+
 export interface SchoolMasterService {
   getDashboard(tenant: TenantContext): Promise<SchoolDashboardSummary>;
 
@@ -73,13 +86,15 @@ export interface SchoolMasterService {
     tenant: TenantContext,
     input: CreateAcademicYearInput,
   ): Promise<typeof academicYears.$inferSelect>;
+  deleteAcademicYear(tenant: TenantContext, yearId: string): Promise<{ deleted: true; id: string }>;
 
   // Classes & Sections
   listClasses(
     tenant: TenantContext,
     academicYearId?: string,
-  ): Promise<Array<typeof classes.$inferSelect>>;
+  ): Promise<Array<(typeof classes.$inferSelect) & { classTeacherName?: string | null }>>;
   createClass(tenant: TenantContext, input: CreateClassInput): Promise<typeof classes.$inferSelect>;
+  deleteClass(tenant: TenantContext, classId: string): Promise<{ deleted: true; id: string }>;
   assignClassTeacher(
     tenant: TenantContext,
     classId: string,
@@ -92,6 +107,7 @@ export interface SchoolMasterService {
     tenant: TenantContext,
     input: CreateSubjectInput,
   ): Promise<typeof subjects.$inferSelect>;
+  deleteSubject(tenant: TenantContext, subjectId: string): Promise<{ deleted: true; id: string }>;
   listSubjectAssignments(
     tenant: TenantContext,
     filters: { classId?: string; staffId?: string },
@@ -100,6 +116,10 @@ export interface SchoolMasterService {
     tenant: TenantContext,
     input: AssignSubjectTeacherInput,
   ): Promise<typeof subjectTeacherAssignments.$inferSelect>;
+  deleteSubjectAssignment(
+    tenant: TenantContext,
+    assignmentId: string,
+  ): Promise<{ deleted: true; id: string }>;
 
   // Timetable
   getClassTimetable(
@@ -110,10 +130,24 @@ export interface SchoolMasterService {
     tenant: TenantContext,
     classId: string,
     input: ReplaceTimetableInput,
+    actor?: SchoolMasterActor,
   ): Promise<Array<typeof timetableSlots.$inferSelect>>;
+  deleteTimetableSlot(
+    tenant: TenantContext,
+    classId: string,
+    slotId: string,
+    actor?: SchoolMasterActor,
+  ): Promise<{ deleted: true; id: string }>;
 
   // Staff
-  listStaff(tenant: TenantContext): Promise<Array<typeof staffProfiles.$inferSelect>>;
+  listStaff(tenant: TenantContext): Promise<
+    Array<
+      (typeof staffProfiles.$inferSelect) & {
+        documents?: Array<typeof staffDocuments.$inferSelect>;
+        documentsCount?: number;
+      }
+    >
+  >;
   createStaff(
     tenant: TenantContext,
     input: CreateStaffInput,
@@ -121,6 +155,16 @@ export interface SchoolMasterService {
     staff: typeof staffProfiles.$inferSelect;
     credential?: ProvisionedCredential;
   }>;
+  updateStaffPermissions(
+    tenant: TenantContext,
+    staffId: string,
+    input: UpdateStaffPermissionsInput,
+  ): Promise<typeof staffProfiles.$inferSelect>;
+  deleteStaff(
+    tenant: TenantContext,
+    staffId: string,
+    actor?: SchoolMasterActor,
+  ): Promise<{ deleted: true; id: string }>;
 
   // Students
   listStudents(
@@ -146,11 +190,13 @@ export interface SchoolMasterService {
     studentId: string,
     input: UpdateStudentInput,
   ): Promise<typeof students.$inferSelect>;
+  deleteStudent(tenant: TenantContext, studentId: string): Promise<{ deleted: true; id: string }>;
 
   // Announcements
   listAnnouncements(
     tenant: TenantContext,
     viewerRole: Role,
+    actor?: SchoolMasterActor,
   ): Promise<
     Array<{
       id: string;
@@ -177,6 +223,10 @@ export interface SchoolMasterService {
     publishedAt: string;
     expiresAt: string | null;
   }>;
+  deleteAnnouncement(
+    tenant: TenantContext,
+    announcementId: string,
+  ): Promise<{ deleted: true; id: string }>;
 }
 
 function generateTempPassword(): string {
@@ -195,7 +245,10 @@ function mapPgUniqueError(err: unknown, conflictMessage: string): never {
 }
 
 export class PgSchoolMasterService implements SchoolMasterService {
-  constructor(private readonly saasDbProvider: () => SaasDb = getSaasDb) {}
+  constructor(
+    private readonly saasDbProvider: () => SaasDb = getSaasDb,
+    private readonly storageService?: ObjectStorageService,
+  ) {}
 
   async getDashboard(tenant: TenantContext): Promise<SchoolDashboardSummary> {
     return withTenantDb(tenant.schemaName, async (db) => {
@@ -328,11 +381,37 @@ export class PgSchoolMasterService implements SchoolMasterService {
     }
   }
 
+  async deleteAcademicYear(tenant: TenantContext, yearId: string) {
+    const objectKeys = await withTenantDb(tenant.schemaName, async (db) => {
+      const keys = await collectHomeworkFileKeys(db, eq(classes.academicYearId, yearId));
+      const [deleted] = await db
+        .delete(academicYears)
+        .where(eq(academicYears.id, yearId))
+        .returning({ id: academicYears.id });
+      if (!deleted) throw new NotFoundError('Academic year not found');
+      return keys;
+    });
+    await this.storageService?.deleteObjects(objectKeys);
+    return { deleted: true as const, id: yearId };
+  }
+
   async listClasses(tenant: TenantContext, academicYearId?: string) {
     return withTenantDb(tenant.schemaName, (db) =>
       db
-        .select()
+        .select({
+          id: classes.id,
+          academicYearId: classes.academicYearId,
+          gradeName: classes.gradeName,
+          section: classes.section,
+          displayOrder: classes.displayOrder,
+          capacity: classes.capacity,
+          classTeacherStaffId: classes.classTeacherStaffId,
+          classTeacherName: staffProfiles.fullName,
+          createdAt: classes.createdAt,
+          updatedAt: classes.updatedAt,
+        })
         .from(classes)
+        .leftJoin(staffProfiles, eq(classes.classTeacherStaffId, staffProfiles.id))
         .where(academicYearId ? eq(classes.academicYearId, academicYearId) : undefined)
         .orderBy(asc(classes.displayOrder), asc(classes.gradeName), asc(classes.section)),
     );
@@ -357,6 +436,20 @@ export class PgSchoolMasterService implements SchoolMasterService {
     } catch (err) {
       mapPgUniqueError(err, `Class ${input.gradeName}-${input.section} already exists for this academic year`);
     }
+  }
+
+  async deleteClass(tenant: TenantContext, classId: string) {
+    const objectKeys = await withTenantDb(tenant.schemaName, async (db) => {
+      const keys = await collectHomeworkFileKeys(db, eq(classes.id, classId));
+      const [deleted] = await db
+        .delete(classes)
+        .where(eq(classes.id, classId))
+        .returning({ id: classes.id });
+      if (!deleted) throw new NotFoundError('Class not found');
+      return keys;
+    });
+    await this.storageService?.deleteObjects(objectKeys);
+    return { deleted: true as const, id: classId };
   }
 
   async assignClassTeacher(tenant: TenantContext, classId: string, staffId: string | null) {
@@ -401,6 +494,20 @@ export class PgSchoolMasterService implements SchoolMasterService {
     }
   }
 
+  async deleteSubject(tenant: TenantContext, subjectId: string) {
+    const objectKeys = await withTenantDb(tenant.schemaName, async (db) => {
+      const keys = await collectHomeworkFileKeys(db, eq(homeworkAssignments.subjectId, subjectId));
+      const [deleted] = await db
+        .delete(subjects)
+        .where(eq(subjects.id, subjectId))
+        .returning({ id: subjects.id });
+      if (!deleted) throw new NotFoundError('Subject not found');
+      return keys;
+    });
+    await this.storageService?.deleteObjects(objectKeys);
+    return { deleted: true as const, id: subjectId };
+  }
+
   async listSubjectAssignments(
     tenant: TenantContext,
     filters: { classId?: string; staffId?: string },
@@ -443,6 +550,54 @@ export class PgSchoolMasterService implements SchoolMasterService {
     }
   }
 
+  async deleteSubjectAssignment(tenant: TenantContext, assignmentId: string) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [deleted] = await db
+        .delete(subjectTeacherAssignments)
+        .where(eq(subjectTeacherAssignments.id, assignmentId))
+        .returning({ id: subjectTeacherAssignments.id });
+      if (!deleted) throw new NotFoundError('Teacher assignment not found');
+      return { deleted: true as const, id: deleted.id };
+    });
+  }
+
+  private async assertCanManageClassTimetable(
+    db: Parameters<Parameters<typeof withTenantDb>[1]>[0],
+    classId: string,
+    actor?: SchoolMasterActor,
+  ) {
+    if (!actor) return;
+    const isSchoolWideManager =
+      actor.effectiveRoles.includes('SCHOOL_ADMIN') ||
+      actor.effectiveRoles.includes('ACADEMIC_COORDINATOR') ||
+      (actor.effectiveRoles.includes('SUB_ADMIN') &&
+        hasPermission(actor.effectiveRoles, 'timetable:manage', actor.departmentPermissions ?? []));
+
+    if (isSchoolWideManager) return;
+
+    // Class Teacher can manage their own assigned class timetable
+    if (actor.effectiveRoles.includes('CLASS_TEACHER')) {
+      const [staff] = await db
+        .select({ id: staffProfiles.id })
+        .from(staffProfiles)
+        .where(eq(staffProfiles.authUserId, actor.userId))
+        .limit(1);
+
+      if (staff) {
+        const assignedClasses = await db
+          .select({ id: classes.id })
+          .from(classes)
+          .where(eq(classes.classTeacherStaffId, staff.id));
+        if (assignedClasses.length > 0 && !assignedClasses.some((c) => c.id === classId)) {
+          throw new ForbiddenError('Class Teachers can only edit the timetable for their assigned class');
+        }
+      }
+      return;
+    }
+
+    throw new ForbiddenError('You do not have permission to manage class timetables');
+  }
+
   async getClassTimetable(tenant: TenantContext, classId: string) {
     return withTenantDb(tenant.schemaName, (db) =>
       db
@@ -457,6 +612,7 @@ export class PgSchoolMasterService implements SchoolMasterService {
     tenant: TenantContext,
     classId: string,
     input: ReplaceTimetableInput,
+    actor?: SchoolMasterActor,
   ) {
     try {
       return await withTenantDb(tenant.schemaName, async (db) => {
@@ -468,6 +624,8 @@ export class PgSchoolMasterService implements SchoolMasterService {
         if (!cls) {
           throw new NotFoundError('Class not found');
         }
+
+        await this.assertCanManageClassTimetable(db, classId, actor);
 
         await db.delete(timetableSlots).where(eq(timetableSlots.classId, classId));
 
@@ -496,15 +654,53 @@ export class PgSchoolMasterService implements SchoolMasterService {
     }
   }
 
+  async deleteTimetableSlot(
+    tenant: TenantContext,
+    classId: string,
+    slotId: string,
+    actor?: SchoolMasterActor,
+  ) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      await this.assertCanManageClassTimetable(db, classId, actor);
+      const [deleted] = await db
+        .delete(timetableSlots)
+        .where(and(eq(timetableSlots.id, slotId), eq(timetableSlots.classId, classId)))
+        .returning({ id: timetableSlots.id });
+      if (!deleted) throw new NotFoundError('Timetable slot not found');
+      return { deleted: true as const, id: deleted.id };
+    });
+  }
+
   async listStaff(tenant: TenantContext) {
-    return withTenantDb(tenant.schemaName, (db) =>
-      db.select().from(staffProfiles).orderBy(asc(staffProfiles.fullName)),
-    );
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [rows, docs] = await Promise.all([
+        db.select().from(staffProfiles).orderBy(asc(staffProfiles.fullName)),
+        db.select().from(staffDocuments).orderBy(desc(staffDocuments.createdAt)),
+      ]);
+      const docsByStaff = new Map<string, Array<typeof staffDocuments.$inferSelect>>();
+      for (const doc of docs) {
+        const list = docsByStaff.get(doc.staffId);
+        if (list) {
+          list.push(doc);
+        } else {
+          docsByStaff.set(doc.staffId, [doc]);
+        }
+      }
+      return rows.map((row) => {
+        const staffDocs = docsByStaff.get(row.id) ?? [];
+        return {
+          ...row,
+          documentsCount: staffDocs.length,
+          documents: staffDocs,
+        };
+      });
+    });
   }
 
   async createStaff(tenant: TenantContext, input: CreateStaffInput) {
     let authUserId: string | null = null;
     let credential: ProvisionedCredential | undefined;
+    const deptPerms = input.primaryRole === 'SUB_ADMIN' ? input.departmentPermissions : [];
 
     if (input.createLoginAccount) {
       const provisioned = await this.provisionTenantAuthUser({
@@ -513,6 +709,7 @@ export class PgSchoolMasterService implements SchoolMasterService {
         email: input.email,
         role: input.primaryRole,
         secondaryRoles: input.secondaryRoles.filter((r) => r !== input.primaryRole),
+        departmentPermissions: deptPerms,
         password: input.initialPassword,
       });
       authUserId = provisioned.userId;
@@ -534,10 +731,14 @@ export class PgSchoolMasterService implements SchoolMasterService {
             email: input.email,
             phone: input.phone ?? null,
             designation: input.designation,
+            department: input.department ?? null,
             primaryRole: input.primaryRole,
+            departmentPermissions: deptPerms,
             qualification: input.qualification ?? null,
             dateOfJoining: input.dateOfJoining ?? null,
             photoUrl: input.photoUrl ?? null,
+            aadhaarNumber: input.aadhaarNumber ?? null,
+            panNumber: input.panNumber ?? null,
           })
           .returning();
         return created!;
@@ -550,6 +751,100 @@ export class PgSchoolMasterService implements SchoolMasterService {
       }
       mapPgUniqueError(err, 'Staff with this employee code or email already exists');
     }
+  }
+
+  async updateStaffPermissions(
+    tenant: TenantContext,
+    staffId: string,
+    input: UpdateStaffPermissionsInput,
+  ) {
+    const updated = await withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({ id: staffProfiles.id, primaryRole: staffProfiles.primaryRole })
+        .from(staffProfiles)
+        .where(eq(staffProfiles.id, staffId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Staff member not found');
+      if (existing.primaryRole !== 'SUB_ADMIN' && input.departmentPermissions.length > 0) {
+        throw new BadRequestError('Manual permissions can only be configured for the Sub Admin role');
+      }
+      const nextPerms = existing.primaryRole === 'SUB_ADMIN' ? input.departmentPermissions : [];
+
+      const [row] = await db
+        .update(staffProfiles)
+        .set({
+          departmentPermissions: nextPerms,
+          ...(input.department !== undefined ? { department: input.department } : {}),
+          ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(staffProfiles.id, staffId))
+        .returning();
+      if (!row) throw new NotFoundError('Staff member not found');
+      return row;
+    });
+
+    if (updated.authUserId) {
+      const saasDb = this.saasDbProvider();
+      await saasDb
+        .update(authUsers)
+        .set({
+          departmentPermissions: updated.departmentPermissions,
+          ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(authUsers.id, updated.authUserId));
+    }
+
+    return updated;
+  }
+
+  async deleteStaff(tenant: TenantContext, staffId: string, actor?: SchoolMasterActor) {
+    const deleted = await withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select()
+        .from(staffProfiles)
+        .where(eq(staffProfiles.id, staffId))
+        .limit(1);
+
+      if (!existing) throw new NotFoundError('Staff member not found');
+
+      if (actor) {
+        if (existing.authUserId && existing.authUserId === actor.userId) {
+          throw new BadRequestError('You cannot delete your own staff account');
+        }
+        if (
+          existing.primaryRole === 'SCHOOL_ADMIN' &&
+          !actor.effectiveRoles.includes('SCHOOL_ADMIN')
+        ) {
+          throw new ForbiddenError('Only a School Admin can delete another School Admin');
+        }
+      }
+
+      const docRows = await db
+        .select({ objectKey: staffDocuments.objectKey })
+        .from(staffDocuments)
+        .where(eq(staffDocuments.staffId, staffId));
+
+      const [removed] = await db
+        .delete(staffProfiles)
+        .where(eq(staffProfiles.id, staffId))
+        .returning({ id: staffProfiles.id, authUserId: staffProfiles.authUserId });
+      return {
+        ...removed!,
+        objectKeys: docRows.map((d) => d.objectKey),
+      };
+    });
+
+    if (deleted.objectKeys.length > 0 && this.storageService) {
+      await this.storageService.deleteObjects(deleted.objectKeys);
+    }
+
+    if (deleted.authUserId) {
+      await this.cleanupOrphanedAuthUsers([deleted.authUserId]);
+    }
+
+    return { deleted: true as const, id: deleted.id };
   }
 
   async listStudents(tenant: TenantContext, query: ListStudentsQuery) {
@@ -714,23 +1009,133 @@ export class PgSchoolMasterService implements SchoolMasterService {
     }
   }
 
-  async listAnnouncements(tenant: TenantContext, viewerRole: Role) {
-    const allowedAudiences: string[] | null =
-      viewerRole === 'SCHOOL_ADMIN' || viewerRole === 'SUPER_ADMIN'
-        ? null
-        : viewerRole === 'CLASS_TEACHER' || viewerRole === 'SUBJECT_TEACHER'
-          ? ['all', 'teachers']
-          : viewerRole === 'STUDENT'
-            ? ['all', 'students']
-            : ['all', 'parents'];
+  async deleteStudent(tenant: TenantContext, studentId: string) {
+    const removedInfo = await withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({
+          id: students.id,
+          authUserId: students.authUserId,
+          parentAuthUserId: students.parentAuthUserId,
+        })
+        .from(students)
+        .where(eq(students.id, studentId))
+        .limit(1);
+
+      if (!existing) throw new NotFoundError('Student not found');
+
+      const objectKeys = await collectHomeworkFileKeys(
+        db,
+        eq(homeworkSubmissions.studentId, studentId),
+      );
+      await db.delete(students).where(eq(students.id, studentId));
+
+      let shouldDeleteParentAuth = false;
+      if (existing.parentAuthUserId) {
+        const [remainingSiblings] = await db
+          .select({ total: count() })
+          .from(students)
+          .where(eq(students.parentAuthUserId, existing.parentAuthUserId));
+        shouldDeleteParentAuth = Number(remainingSiblings?.total ?? 0) === 0;
+      }
+
+      return {
+        id: existing.id,
+        authUserId: existing.authUserId,
+        parentAuthUserId: shouldDeleteParentAuth ? existing.parentAuthUserId : null,
+        objectKeys,
+      };
+    });
+    await this.storageService?.deleteObjects(removedInfo.objectKeys);
+
+    const authIdsToClean = [removedInfo.authUserId, removedInfo.parentAuthUserId].filter(
+      (id): id is string => Boolean(id),
+    );
+    if (authIdsToClean.length > 0) {
+      await this.cleanupOrphanedAuthUsers(authIdsToClean);
+    }
+
+    return { deleted: true as const, id: removedInfo.id };
+  }
+
+  async listAnnouncements(tenant: TenantContext, viewerRole: Role, actor?: SchoolMasterActor) {
+    const canManageAnnouncements =
+      viewerRole === 'SCHOOL_ADMIN' ||
+      viewerRole === 'SUPER_ADMIN' ||
+      (actor
+        ? hasPermission(
+            actor.effectiveRoles,
+            'school:announcements:manage',
+            actor.departmentPermissions ?? [],
+          )
+        : false);
+
+    const allowedAudiences: string[] | null = canManageAnnouncements
+      ? null
+      : viewerRole === 'CLASS_TEACHER' || viewerRole === 'SUBJECT_TEACHER'
+        ? ['all', 'teachers', 'staff']
+        : viewerRole === 'VAN_DRIVER'
+          ? ['all', 'drivers', 'staff']
+          : viewerRole === 'HR' ||
+              viewerRole === 'ACCOUNTS_STAFF' ||
+              viewerRole === 'ACADEMIC_COORDINATOR' ||
+              viewerRole === 'EXAM_COORDINATOR' ||
+              viewerRole === 'SUB_ADMIN'
+            ? ['all', 'staff']
+            : viewerRole === 'STUDENT'
+              ? ['all', 'students']
+              : ['all', 'parents'];
 
     return withTenantDb(tenant.schemaName, async (db) => {
+      const conditions = [];
+
+      if (allowedAudiences) {
+        conditions.push(inArray(announcements.targetAudience, allowedAudiences));
+        // Hide expired notices from regular recipients
+        conditions.push(
+          or(isNull(announcements.expiresAt), gt(announcements.expiresAt, new Date())),
+        );
+      }
+
+      // Filter class-targeted notices for students and parents
+      if (!canManageAnnouncements && actor) {
+        if (viewerRole === 'STUDENT') {
+          const [stu] = await db
+            .select({ classId: students.classId })
+            .from(students)
+            .where(eq(students.authUserId, actor.userId))
+            .limit(1);
+          if (stu?.classId) {
+            conditions.push(
+              or(isNull(announcements.targetClassId), eq(announcements.targetClassId, stu.classId)),
+            );
+          } else {
+            conditions.push(isNull(announcements.targetClassId));
+          }
+        } else if (viewerRole === 'PARENT') {
+          const childrenRows = await db
+            .select({ classId: students.classId })
+            .from(students)
+            .where(eq(students.parentAuthUserId, actor.userId));
+          const classIds = childrenRows
+            .map((c) => c.classId)
+            .filter((id): id is string => Boolean(id));
+          if (classIds.length > 0) {
+            conditions.push(
+              or(
+                isNull(announcements.targetClassId),
+                inArray(announcements.targetClassId, classIds),
+              ),
+            );
+          } else {
+            conditions.push(isNull(announcements.targetClassId));
+          }
+        }
+      }
+
       const rows = await db
         .select()
         .from(announcements)
-        .where(
-          allowedAudiences ? inArray(announcements.targetAudience, allowedAudiences) : undefined,
-        )
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
         .orderBy(desc(announcements.publishedAt))
         .limit(50);
 
@@ -780,12 +1185,24 @@ export class PgSchoolMasterService implements SchoolMasterService {
     });
   }
 
+  async deleteAnnouncement(tenant: TenantContext, announcementId: string) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [deleted] = await db
+        .delete(announcements)
+        .where(eq(announcements.id, announcementId))
+        .returning({ id: announcements.id });
+      if (!deleted) throw new NotFoundError('Announcement not found');
+      return { deleted: true as const, id: deleted.id };
+    });
+  }
+
   private async provisionTenantAuthUser(params: {
     tenantId: string;
     name: string;
     email: string;
     role: Role;
     secondaryRoles: Role[];
+    departmentPermissions?: string[];
     password?: string;
     reuseExistingParentInTenant?: boolean;
   }): Promise<{ userId: string; rawPassword: string; created: boolean }> {
@@ -824,6 +1241,7 @@ export class PgSchoolMasterService implements SchoolMasterService {
         emailVerified: true,
         role: params.role,
         secondaryRoles: params.secondaryRoles,
+        departmentPermissions: params.departmentPermissions ?? [],
         tenantId: params.tenantId,
         isActive: true,
       });

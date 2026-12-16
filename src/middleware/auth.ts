@@ -2,8 +2,10 @@ import type { MiddlewareHandler } from 'hono';
 import type { SessionResolver } from '../auth/auth.js';
 import {
   FEE_BLOCKED_ROLES,
+  hasAnyPermission,
   hasAnyRole,
   hasPermission,
+  isImportantDeleteAuthorized,
   type Permission,
   type Role,
 } from '../auth/roles.js';
@@ -147,7 +149,7 @@ export function requireRoles(...allowedRoles: Role[]): MiddlewareHandler<AppEnv>
 }
 
 /**
- * RBAC Permission Guard: checks fine-grained permission matrix.
+ * RBAC Permission Guard: checks fine-grained permission matrix including Sub Admin department grants.
  */
 export function requirePermission(permission: Permission): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
@@ -155,12 +157,13 @@ export function requirePermission(permission: Permission): MiddlewareHandler<App
     if (!user) {
       throw new UnauthorizedError('Authentication required');
     }
-    if (!hasPermission(user.effectiveRoles, permission)) {
+    if (!hasPermission(user.effectiveRoles, permission, user.departmentPermissions ?? [])) {
       logger.warn(
         {
           requestId: c.get('requestId'),
           actorId: user.id,
           effectiveRoles: user.effectiveRoles,
+          departmentPermissions: user.departmentPermissions ?? [],
           requiredPermission: permission,
           path: c.req.path,
         },
@@ -173,36 +176,106 @@ export function requirePermission(permission: Permission): MiddlewareHandler<App
 }
 
 /**
+ * RBAC Multi-Permission Guard: allows request if user has ANY of the specified permissions.
+ */
+export function requireAnyPermission(...permissions: Permission[]): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const user = c.get('authUser');
+    if (!user) {
+      throw new UnauthorizedError('Authentication required');
+    }
+    if (!hasAnyPermission(user.effectiveRoles, permissions, user.departmentPermissions ?? [])) {
+      logger.warn(
+        {
+          requestId: c.get('requestId'),
+          actorId: user.id,
+          effectiveRoles: user.effectiveRoles,
+          departmentPermissions: user.departmentPermissions ?? [],
+          requiredPermissions: permissions,
+          path: c.req.path,
+        },
+        'RBAC: Denied route access due to missing any required permission',
+      );
+      throw new ForbiddenError('You do not have permission to perform this action');
+    }
+    await next();
+  };
+}
+
+/**
+ * Important Delete Authorization Guard:
+ * Only SCHOOL_ADMIN, or SUB_ADMIN with the matching department permission, can delete core/important records.
+ */
+export function requireImportantDelete(...requiredPermissions: Permission[]): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const user = c.get('authUser');
+    if (!user) {
+      throw new UnauthorizedError('Authentication required');
+    }
+    if (
+      !isImportantDeleteAuthorized(
+        user.effectiveRoles,
+        requiredPermissions,
+        user.departmentPermissions ?? [],
+      )
+    ) {
+      logger.warn(
+        {
+          requestId: c.get('requestId'),
+          actorId: user.id,
+          effectiveRoles: user.effectiveRoles,
+          departmentPermissions: user.departmentPermissions ?? [],
+          requiredPermissions,
+          path: c.req.path,
+        },
+        'RBAC: Denied delete of important record',
+      );
+      throw new ForbiddenError(
+        'Only School Admin or an authorized Sub Admin can delete this record',
+      );
+    }
+    await next();
+  };
+}
+
+/**
  * Hard Bias-Free Fee Isolation Guard:
- * Explicitly blocks CLASS_TEACHER, SUBJECT_TEACHER, and STUDENT from ANY fee/finance endpoint,
- * even if a route is misconfigured.
- * - `admin_only`: Only SCHOOL_ADMIN
- * - `admin_or_parent`: SCHOOL_ADMIN or PARENT (parent routes still enforce child ownership)
+ * Explicitly blocks Teachers, Students, Van Drivers, Academic/Exam Coordinators, and HR
+ * from ANY fee/finance endpoint, even if a route is misconfigured.
+ * - `admin_only`: SCHOOL_ADMIN, ACCOUNTS_STAFF, or SUB_ADMIN with `accounts` (`fees:manage`) permission
+ * - `admin_or_parent`: above OR PARENT (parent routes still enforce child ownership)
  */
 export function requireFeeAccess(
   mode: 'admin_only' | 'admin_or_parent',
 ): MiddlewareHandler<AppEnv> {
-  const allowed: Role[] =
-    mode === 'admin_only' ? ['SCHOOL_ADMIN'] : ['SCHOOL_ADMIN', 'PARENT'];
-
   return async (c, next) => {
     const user = c.get('authUser');
     if (!user) {
       throw new UnauthorizedError('Authentication required');
     }
 
-    // Explicit hard block for teachers & students regardless of secondary roles
+    const canManageFees =
+      user.effectiveRoles.includes('SCHOOL_ADMIN') ||
+      user.effectiveRoles.includes('ACCOUNTS_STAFF') ||
+      (user.effectiveRoles.includes('SUB_ADMIN') &&
+        hasPermission(user.effectiveRoles, 'fees:manage', user.departmentPermissions ?? []));
+
+    const canAccessAsParent =
+      mode === 'admin_or_parent' && user.effectiveRoles.includes('PARENT');
+
+    // Explicit hard block for teachers, students & non-finance roles unless explicitly elevated
     const isHardBlocked =
-      !user.effectiveRoles.includes('SCHOOL_ADMIN') &&
-      !user.effectiveRoles.includes('PARENT') &&
+      !canManageFees &&
+      !canAccessAsParent &&
       user.effectiveRoles.some((r) => FEE_BLOCKED_ROLES.has(r));
 
-    if (isHardBlocked || !hasAnyRole(user.effectiveRoles, allowed)) {
+    if (isHardBlocked || (!canManageFees && !canAccessAsParent)) {
       logger.warn(
         {
           requestId: c.get('requestId'),
           actorId: user.id,
           effectiveRoles: user.effectiveRoles,
+          departmentPermissions: user.departmentPermissions ?? [],
           feeMode: mode,
           path: c.req.path,
         },

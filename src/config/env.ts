@@ -8,7 +8,7 @@ const envSchema = z.object({
   APP_BASE_DOMAIN: z.string().min(1).default('schoolerp.local'),
   CORS_ORIGINS: z
     .string()
-    .default('http://localhost:5173,http://localhost:3000')
+    .default('http://localhost:5173,http://127.0.0.1:5174,http://localhost:3000')
     .transform((val) =>
       val
         .split(',')
@@ -50,6 +50,32 @@ const envSchema = z.object({
     .string()
     .min(16)
     .default('dev-payment-webhook-secret-change-me'),
+
+  // Neon Object Storage (S3-compatible, injected by `neon env pull` / `neon deploy`)
+  AWS_ACCESS_KEY_ID: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined)),
+  AWS_SECRET_ACCESS_KEY: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined)),
+  AWS_ENDPOINT_URL_S3: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined))
+    .refine(
+      (v) => !v || z.string().url().safeParse(v).success,
+      'AWS_ENDPOINT_URL_S3 must be a valid URL',
+    ),
+  AWS_REGION: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : 'us-east-1')),
+  NEON_STORAGE_BUCKET: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : 'erp-documents')),
 
   // Rate limiting & Logging
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),

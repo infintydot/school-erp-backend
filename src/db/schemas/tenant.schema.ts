@@ -78,10 +78,14 @@ export const staffProfiles = pgTable(
     email: text('email').notNull(),
     phone: text('phone'),
     designation: text('designation').notNull(),
-    primaryRole: text('primary_role').notNull(), // SCHOOL_ADMIN | CLASS_TEACHER | SUBJECT_TEACHER
+    department: text('department'),
+    primaryRole: text('primary_role').notNull(), // SCHOOL_ADMIN | SUB_ADMIN | HR | ACADEMIC_COORDINATOR | EXAM_COORDINATOR | ACCOUNTS_STAFF | CLASS_TEACHER | SUBJECT_TEACHER | VAN_DRIVER
+    departmentPermissions: text('department_permissions').array().notNull().default([]),
     qualification: text('qualification'),
     dateOfJoining: date('date_of_joining'),
     photoUrl: text('photo_url'),
+    aadhaarNumber: text('aadhaar_number'),
+    panNumber: text('pan_number'),
     isActive: boolean('is_active').notNull().default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -353,6 +357,13 @@ export const exams = pgTable(
     title: text('title').notNull(),
     examType: text('exam_type').notNull(), // daily | monthly | quarterly | half_yearly | annual
     examDate: date('exam_date').notNull(),
+    startTime: text('start_time'), // HH:MM
+    endTime: text('end_time'), // HH:MM
+    roomNumber: text('room_number'),
+    invigilatorStaffId: uuid('invigilator_staff_id').references(() => staffProfiles.id, {
+      onDelete: 'set null',
+    }),
+    instructions: text('instructions'),
     maxMarks: doublePrecision('max_marks').notNull().default(100),
     chapterTopic: text('chapter_topic'),
     createdByUserId: text('created_by_user_id').notNull(),
@@ -467,6 +478,7 @@ export const homeworkAssignments = pgTable(
     description: text('description').notNull(),
     attachmentUrl: text('attachment_url'),
     dueDate: date('due_date').notNull(),
+    maxMarks: integer('max_marks'), // null = feedback only
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index('homework_class_due_idx').on(table.classId, table.dueDate)],
@@ -482,16 +494,71 @@ export const homeworkSubmissions = pgTable(
     studentId: uuid('student_id')
       .notNull()
       .references(() => students.id, { onDelete: 'cascade' }),
-    status: text('status').notNull().default('submitted'), // submitted | late | reviewed
+    status: text('status').notNull().default('submitted'), // submitted | late | reviewed | returned
+    attemptNumber: integer('attempt_number').notNull().default(1),
+    isLate: boolean('is_late').notNull().default(false),
     submissionText: text('submission_text'),
     attachmentUrl: text('attachment_url'),
     submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow(),
+    marksObtained: doublePrecision('marks_obtained'),
     teacherFeedback: text('teacher_feedback'),
     reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    reviewedByUserId: text('reviewed_by_user_id'),
   },
   (table) => [
     uniqueIndex('homework_submissions_hw_student_uidx').on(table.homeworkId, table.studentId),
     index('homework_submissions_student_idx').on(table.studentId),
+  ],
+);
+
+/** Earlier attempts, copied here just before a student replaces them. */
+export const homeworkSubmissionVersions = pgTable(
+  'homework_submission_versions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    submissionId: uuid('submission_id')
+      .notNull()
+      .references(() => homeworkSubmissions.id, { onDelete: 'cascade' }),
+    attemptNumber: integer('attempt_number').notNull(),
+    status: text('status').notNull(), // submitted | late | returned
+    isLate: boolean('is_late').notNull(),
+    submissionText: text('submission_text'),
+    attachmentUrl: text('attachment_url'),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull(),
+    teacherFeedback: text('teacher_feedback'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    reviewedByUserId: text('reviewed_by_user_id'),
+  },
+  (table) => [
+    uniqueIndex('homework_submission_versions_attempt_uidx').on(
+      table.submissionId,
+      table.attemptNumber,
+    ),
+  ],
+);
+
+/**
+ * Files per attempt. A file kept from an earlier attempt gets a new row with the same objectKey,
+ * so stored objects may only be deleted together with the whole submission.
+ */
+export const homeworkSubmissionFiles = pgTable(
+  'homework_submission_files',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    submissionId: uuid('submission_id')
+      .notNull()
+      .references(() => homeworkSubmissions.id, { onDelete: 'cascade' }),
+    attemptNumber: integer('attempt_number').notNull(),
+    position: integer('position').notNull().default(0),
+    fileName: text('file_name').notNull(),
+    contentType: text('content_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    bucketName: text('bucket_name').notNull(),
+    objectKey: text('object_key').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('homework_submission_files_attempt_idx').on(table.submissionId, table.attemptNumber),
   ],
 );
 
@@ -657,8 +724,11 @@ export const feeReminderLogs = pgTable(
     studentId: uuid('student_id')
       .notNull()
       .references(() => students.id, { onDelete: 'cascade' }),
-    channel: text('channel').notNull(), // ivr_call | whatsapp
-    status: text('status').notNull().default('queued'), // queued | sent | answered | failed
+    channel: text('channel').notNull(), // ivr_call | whatsapp | sms | email | call
+    status: text('status').notNull().default('queued'), // queued | sent | delivered | answered | failed
+    message: text('message'),
+    recipientPhone: text('recipient_phone'),
+    sentByUserId: text('sent_by_user_id'),
     paymentLink: text('payment_link'),
     triggeredAt: timestamp('triggered_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -737,6 +807,7 @@ export const inventoryItems = pgTable(
     quantityInStock: integer('quantity_in_stock').notNull().default(0),
     reorderLevel: integer('reorder_level').notNull().default(10),
     unitCostMinorUnits: integer('unit_cost_minor_units').notNull().default(0),
+    purchaseDate: date('purchase_date'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -755,6 +826,11 @@ export const busRoutes = pgTable(
     vehicleNumber: text('vehicle_number').notNull(),
     driverName: text('driver_name').notNull(),
     driverPhone: text('driver_phone').notNull(),
+    driverStaffId: uuid('driver_staff_id').references(() => staffProfiles.id, {
+      onDelete: 'set null',
+    }),
+    driverAuthUserId: text('driver_auth_user_id'),
+    tripStatus: text('trip_status').notNull().default('idle'), // idle | pickup_started | at_school | drop_started | completed
     stops: jsonb('stops')
       .$type<Array<{ name: string; seq: number; lat: number; lng: number; etaMinutes: number }>>()
       .notNull()
@@ -849,6 +925,105 @@ export const onboardingRequests = pgTable(
   ],
 );
 
+// --- Migration v7: HR Attendance/Salary/Holidays, Dynamic Categories ---
+
+export const staffAttendance = pgTable(
+  'staff_attendance',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    attendanceDate: date('attendance_date').notNull(),
+    checkInTime: text('check_in_time'), // HH:MM
+    checkOutTime: text('check_out_time'), // HH:MM
+    workingHours: doublePrecision('working_hours'),
+    status: text('status').notNull().default('present'), // present | absent | half_day | late | on_leave
+    remarks: text('remarks'),
+    markedByUserId: text('marked_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('staff_attendance_staff_date_uidx').on(table.staffId, table.attendanceDate),
+    index('staff_attendance_date_status_idx').on(table.attendanceDate, table.status),
+  ],
+);
+
+export const staffSalaryStructures = pgTable(
+  'staff_salary_structures',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    basicMinorUnits: integer('basic_minor_units').notNull().default(0),
+    hraMinorUnits: integer('hra_minor_units').notNull().default(0),
+    allowancesMinorUnits: integer('allowances_minor_units').notNull().default(0),
+    pfPercentage: doublePrecision('pf_percentage').notNull().default(12),
+    esiPercentage: doublePrecision('esi_percentage').notNull().default(0),
+    taxMinorUnits: integer('tax_minor_units').notNull().default(0),
+    bankAccountNumber: text('bank_account_number'),
+    bankIfsc: text('bank_ifsc'),
+    panNumber: text('pan_number'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('staff_salary_structures_staff_uidx').on(table.staffId)],
+);
+
+export const schoolHolidays = pgTable(
+  'school_holidays',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: text('name').notNull(),
+    holidayDate: date('holiday_date').notNull(),
+    holidayType: text('holiday_type').notNull().default('public'), // public | school | optional
+    description: text('description'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('school_holidays_date_idx').on(table.holidayDate)],
+);
+
+export const customCategories = pgTable(
+  'custom_categories',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    domain: text('domain').notNull(), // expense | inventory
+    name: text('name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('custom_categories_domain_name_uidx').on(table.domain, table.name)],
+);
+
+// --- Migration v8: Staff KYC & Neon Object Storage Documents ---
+
+export const staffDocuments = pgTable(
+  'staff_documents',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    staffId: uuid('staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    documentType: text('document_type').notNull(), // aadhaar | pan | degree_certificate | experience_certificate | police_verification | other
+    title: text('title').notNull(),
+    fileName: text('file_name').notNull(),
+    contentType: text('content_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    bucketName: text('bucket_name').notNull(),
+    objectKey: text('object_key').notNull(),
+    documentNumberMasked: text('document_number_masked'),
+    verificationStatus: text('verification_status').notNull().default('uploaded'), // uploaded | verified | rejected
+    remarks: text('remarks'),
+    uploadedByUserId: text('uploaded_by_user_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('staff_documents_staff_created_idx').on(table.staffId, table.createdAt),
+    uniqueIndex('staff_documents_object_key_uidx').on(table.objectKey),
+  ],
+);
+
 export const tenantSchema = {
   schoolSettings,
   tenantAuditLogs,
@@ -870,6 +1045,8 @@ export const tenantSchema = {
   syllabusTopics,
   homeworkAssignments,
   homeworkSubmissions,
+  homeworkSubmissionVersions,
+  homeworkSubmissionFiles,
   studentBadges,
   libraryBooks,
   libraryLoans,
@@ -887,6 +1064,11 @@ export const tenantSchema = {
   busGpsPings,
   onboardingInvites,
   onboardingRequests,
+  staffAttendance,
+  staffSalaryStructures,
+  schoolHolidays,
+  customCategories,
+  staffDocuments,
 };
 
 export type TenantSchema = typeof tenantSchema;

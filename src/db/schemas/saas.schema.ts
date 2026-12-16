@@ -45,10 +45,16 @@ export const subscriptionStatusEnum = saasCore.enum('subscription_status', [
 export const userRoleEnum = saasCore.enum('user_role', [
   'SUPER_ADMIN',
   'SCHOOL_ADMIN',
+  'SUB_ADMIN',
+  'HR',
+  'ACADEMIC_COORDINATOR',
+  'EXAM_COORDINATOR',
+  'ACCOUNTS_STAFF',
   'CLASS_TEACHER',
   'SUBJECT_TEACHER',
   'STUDENT',
   'PARENT',
+  'VAN_DRIVER',
 ]);
 
 export const tenants = saasCore.table(
@@ -150,6 +156,7 @@ export const authUsers = saasCore.table(
     image: text('image'),
     role: userRoleEnum('role').notNull().default('STUDENT'),
     secondaryRoles: text('secondary_roles').array().notNull().default([]),
+    departmentPermissions: text('department_permissions').array().notNull().default([]),
     tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
     isActive: boolean('is_active').notNull().default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

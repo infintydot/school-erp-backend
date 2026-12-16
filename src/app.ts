@@ -12,6 +12,7 @@ import { checkDbHealth as defaultCheckDbHealth } from './db/client.js';
 import { PgTenantRepository, type TenantRepository } from './db/tenant/tenant-lookup.js';
 import { buildOpenApiSpec } from './docs/openapi.spec.js';
 import { attachSessionMiddleware } from './middleware/auth.js';
+import { NeonObjectStorageService, type ObjectStorageService } from './lib/storage.js';
 import { globalErrorHandler, notFoundHandler } from './middleware/error-handler.js';
 import { createRateLimiter, type RateLimitStore } from './middleware/rate-limit.js';
 import { requestContextMiddleware } from './middleware/request-id.js';
@@ -20,6 +21,10 @@ import {
   PgFinanceService,
   type FinanceService,
 } from './modules/finance/finance.service.js';
+import {
+  PgHomeworkService,
+  type HomeworkService,
+} from './modules/homework/homework.service.js';
 import {
   PgOnboardingService,
   type OnboardingService,
@@ -36,6 +41,10 @@ import {
   PgSchoolMasterService,
   type SchoolMasterService,
 } from './modules/school-master/school-master.service.js';
+import {
+  PgStaffDocumentsService,
+  type StaffDocumentsService,
+} from './modules/staff-documents/staff-documents.service.js';
 import {
   PgSuperAdminService,
   type SuperAdminService,
@@ -55,9 +64,12 @@ export interface CreateAppDeps {
   schoolMasterService?: SchoolMasterService;
   teachersService?: TeachersService;
   portalsService?: PortalsService;
+  homeworkService?: HomeworkService;
   financeService?: FinanceService;
   operationsService?: OperationsService;
   onboardingService?: OnboardingService;
+  objectStorageService?: ObjectStorageService;
+  staffDocumentsService?: StaffDocumentsService;
   checkDbHealth?: () => Promise<{ ok: boolean; latencyMs: number }>;
   rateLimitStore?: RateLimitStore;
   auth?: BetterAuthInstance;
@@ -75,9 +87,14 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
     new PgSuperAdminService({
       tenantRepository: tenantRepository instanceof PgTenantRepository ? tenantRepository : undefined,
     });
-  const schoolMasterService = deps.schoolMasterService ?? new PgSchoolMasterService();
+  const objectStorageService = deps.objectStorageService ?? new NeonObjectStorageService(env);
+  const schoolMasterService =
+    deps.schoolMasterService ?? new PgSchoolMasterService(undefined, objectStorageService);
+  const staffDocumentsService =
+    deps.staffDocumentsService ?? new PgStaffDocumentsService(objectStorageService);
   const teachersService = deps.teachersService ?? new PgTeachersService();
   const portalsService = deps.portalsService ?? new PgPortalsService();
+  const homeworkService = deps.homeworkService ?? new PgHomeworkService(objectStorageService);
   const financeService = deps.financeService ?? new PgFinanceService();
   const operationsService = deps.operationsService ?? new PgOperationsService();
   const onboardingService =
@@ -171,9 +188,11 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       schoolMasterService,
       teachersService,
       portalsService,
+      homeworkService,
       financeService,
       operationsService,
       onboardingService,
+      staffDocumentsService,
       paymentWebhookSecret: env.PAYMENT_WEBHOOK_SECRET,
       baseDomain: env.APP_BASE_DOMAIN,
     }),

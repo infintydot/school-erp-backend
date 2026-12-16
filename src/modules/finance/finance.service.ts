@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import type { Role } from '../../auth/roles.js';
 import {
+  classes,
   feePayments,
+  feeReminderLogs,
   feeStructures,
   schoolSettings,
   studentFeeLedgers,
@@ -14,6 +16,7 @@ import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors
 import type {
   AssignFeeLedgerInput,
   CreateFeeStructureInput,
+  DispatchFeeReminderInput,
   InitiateOnlinePaymentInput,
   PaymentWebhookPayload,
   RecordOfflinePaymentInput,
@@ -32,6 +35,7 @@ export interface DefaulterItem {
   studentId: string;
   studentName: string;
   admissionNumber: string;
+  className?: string;
   parentName: string;
   parentPhone: string;
   title: string;
@@ -41,6 +45,24 @@ export interface DefaulterItem {
   amountPaidMinorUnits: number;
   balanceMinorUnits: number;
   status: string;
+  reminderCount?: number;
+  lastReminderChannel?: string | null;
+  lastReminderAt?: string | null;
+}
+
+export interface FeeReminderLogItem {
+  id: string;
+  ledgerId: string;
+  studentId: string;
+  studentName: string;
+  parentName: string;
+  parentPhone: string;
+  feeTitle: string;
+  channel: string;
+  status: string;
+  message: string | null;
+  sentByUserId: string | null;
+  triggeredAt: string;
 }
 
 export interface DigitalReceiptView {
@@ -78,11 +100,26 @@ export interface FinanceService {
     input: CreateFeeStructureInput,
   ): Promise<typeof feeStructures.$inferSelect>;
   listFeeStructures(tenant: TenantContext): Promise<Array<typeof feeStructures.$inferSelect>>;
+  deleteFeeStructure(
+    tenant: TenantContext,
+    structureId: string,
+  ): Promise<{ deleted: true; id: string }>;
   assignFeeLedgers(
     tenant: TenantContext,
     input: AssignFeeLedgerInput,
   ): Promise<{ assignedCount: number }>;
+  listFeeLedgers(
+    tenant: TenantContext,
+    filters?: { status?: string; classId?: string; studentId?: string },
+  ): Promise<DefaulterItem[]>;
+  deleteFeeLedger(tenant: TenantContext, ledgerId: string): Promise<{ deleted: true; id: string }>;
   listDefaulters(tenant: TenantContext): Promise<DefaulterItem[]>;
+  dispatchFeeReminders(
+    tenant: TenantContext,
+    input: DispatchFeeReminderInput,
+    actorUserId: string,
+  ): Promise<{ dispatchedCount: number; logs: FeeReminderLogItem[] }>;
+  listFeeReminders(tenant: TenantContext): Promise<FeeReminderLogItem[]>;
   recordOfflinePayment(
     tenant: TenantContext,
     input: RecordOfflinePaymentInput,
@@ -214,6 +251,89 @@ export class PgFinanceService implements FinanceService {
     );
   }
 
+  async deleteFeeStructure(tenant: TenantContext, structureId: string) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [deleted] = await db
+        .delete(feeStructures)
+        .where(eq(feeStructures.id, structureId))
+        .returning({ id: feeStructures.id });
+      if (!deleted) throw new NotFoundError('Fee structure not found');
+      return { deleted: true as const, id: deleted.id };
+    });
+  }
+
+  async listFeeLedgers(
+    tenant: TenantContext,
+    filters?: { status?: string; classId?: string; studentId?: string },
+  ): Promise<DefaulterItem[]> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const conditions = [];
+      if (filters?.status) conditions.push(eq(studentFeeLedgers.status, filters.status));
+      if (filters?.studentId) conditions.push(eq(studentFeeLedgers.studentId, filters.studentId));
+      if (filters?.classId) conditions.push(eq(students.classId, filters.classId));
+
+      const rows = await db
+        .select({
+          ledgerId: studentFeeLedgers.id,
+          studentId: students.id,
+          studentName: students.fullName,
+          admissionNumber: students.admissionNumber,
+          gradeName: classes.gradeName,
+          section: classes.section,
+          parentName: students.parentName,
+          parentPhone: students.parentPhone,
+          title: studentFeeLedgers.title,
+          category: studentFeeLedgers.category,
+          dueDate: studentFeeLedgers.dueDate,
+          amountDueMinorUnits: studentFeeLedgers.amountDueMinorUnits,
+          amountPaidMinorUnits: studentFeeLedgers.amountPaidMinorUnits,
+          status: studentFeeLedgers.status,
+        })
+        .from(studentFeeLedgers)
+        .innerJoin(students, eq(studentFeeLedgers.studentId, students.id))
+        .leftJoin(classes, eq(students.classId, classes.id))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(studentFeeLedgers.dueDate)
+        .limit(500);
+
+      return rows.map((r) => ({
+        ledgerId: r.ledgerId,
+        studentId: r.studentId,
+        studentName: r.studentName,
+        admissionNumber: r.admissionNumber,
+        className: r.gradeName ? `Grade ${r.gradeName}-${r.section ?? ''}` : undefined,
+        parentName: r.parentName,
+        parentPhone: r.parentPhone,
+        title: r.title,
+        category: r.category,
+        dueDate: r.dueDate,
+        amountDueMinorUnits: r.amountDueMinorUnits,
+        amountPaidMinorUnits: r.amountPaidMinorUnits,
+        balanceMinorUnits: Math.max(0, r.amountDueMinorUnits - r.amountPaidMinorUnits),
+        status: r.status,
+      }));
+    });
+  }
+
+  async deleteFeeLedger(tenant: TenantContext, ledgerId: string) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({
+          id: studentFeeLedgers.id,
+          amountPaidMinorUnits: studentFeeLedgers.amountPaidMinorUnits,
+        })
+        .from(studentFeeLedgers)
+        .where(eq(studentFeeLedgers.id, ledgerId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Fee ledger not found');
+      if (existing.amountPaidMinorUnits > 0) {
+        throw new BadRequestError('Cannot delete a fee ledger that already has captured payments');
+      }
+      await db.delete(studentFeeLedgers).where(eq(studentFeeLedgers.id, ledgerId));
+      return { deleted: true as const, id: existing.id };
+    });
+  }
+
   async assignFeeLedgers(tenant: TenantContext, input: AssignFeeLedgerInput) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const [structure] = await db
@@ -280,13 +400,14 @@ export class PgFinanceService implements FinanceService {
 
   async listDefaulters(tenant: TenantContext): Promise<DefaulterItem[]> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const today = new Date().toISOString().slice(0, 10);
       const rows = await db
         .select({
           ledgerId: studentFeeLedgers.id,
           studentId: students.id,
           studentName: students.fullName,
           admissionNumber: students.admissionNumber,
+          gradeName: classes.gradeName,
+          section: classes.section,
           parentName: students.parentName,
           parentPhone: students.parentPhone,
           title: studentFeeLedgers.title,
@@ -298,17 +419,198 @@ export class PgFinanceService implements FinanceService {
         })
         .from(studentFeeLedgers)
         .innerJoin(students, eq(studentFeeLedgers.studentId, students.id))
-        .where(
-          and(
-            inArray(studentFeeLedgers.status, ['pending', 'partial', 'overdue']),
-            lt(studentFeeLedgers.dueDate, today),
-          ),
-        )
-        .orderBy(studentFeeLedgers.dueDate);
+        .leftJoin(classes, eq(students.classId, classes.id))
+        .where(inArray(studentFeeLedgers.status, ['pending', 'partial', 'overdue']))
+        .orderBy(studentFeeLedgers.dueDate)
+        .limit(300);
+
+      const ledgerIds = rows.map((r) => r.ledgerId);
+      const reminderLogs =
+        ledgerIds.length > 0
+          ? await db
+              .select()
+              .from(feeReminderLogs)
+              .where(inArray(feeReminderLogs.ledgerId, ledgerIds))
+              .orderBy(desc(feeReminderLogs.triggeredAt))
+          : [];
+
+      const countByLedger = new Map<string, number>();
+      const latestByLedger = new Map<string, { channel: string; triggeredAt: string }>();
+      for (const log of reminderLogs) {
+        countByLedger.set(log.ledgerId, (countByLedger.get(log.ledgerId) ?? 0) + 1);
+        if (!latestByLedger.has(log.ledgerId)) {
+          latestByLedger.set(log.ledgerId, {
+            channel: log.channel,
+            triggeredAt: log.triggeredAt.toISOString(),
+          });
+        }
+      }
+
+      return rows
+        .filter((r) => r.amountDueMinorUnits > r.amountPaidMinorUnits)
+        .map((r) => {
+          const latest = latestByLedger.get(r.ledgerId);
+          return {
+            ledgerId: r.ledgerId,
+            studentId: r.studentId,
+            studentName: r.studentName,
+            admissionNumber: r.admissionNumber,
+            className: r.gradeName ? `Grade ${r.gradeName}-${r.section ?? ''}` : undefined,
+            parentName: r.parentName,
+            parentPhone: r.parentPhone,
+            title: r.title,
+            category: r.category,
+            dueDate: r.dueDate,
+            amountDueMinorUnits: r.amountDueMinorUnits,
+            amountPaidMinorUnits: r.amountPaidMinorUnits,
+            balanceMinorUnits: Math.max(0, r.amountDueMinorUnits - r.amountPaidMinorUnits),
+            status: r.status,
+            reminderCount: countByLedger.get(r.ledgerId) ?? 0,
+            lastReminderChannel: latest?.channel ?? null,
+            lastReminderAt: latest?.triggeredAt ?? null,
+          };
+        });
+    });
+  }
+
+  async dispatchFeeReminders(
+    tenant: TenantContext,
+    input: DispatchFeeReminderInput,
+    actorUserId: string,
+  ): Promise<{ dispatchedCount: number; logs: FeeReminderLogItem[] }> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const targetLedgers = input.bulkAllOverdue
+        ? await db
+            .select({
+              ledgerId: studentFeeLedgers.id,
+              studentId: students.id,
+              studentName: students.fullName,
+              parentName: students.parentName,
+              parentPhone: students.parentPhone,
+              feeTitle: studentFeeLedgers.title,
+              amountDueMinorUnits: studentFeeLedgers.amountDueMinorUnits,
+              amountPaidMinorUnits: studentFeeLedgers.amountPaidMinorUnits,
+              dueDate: studentFeeLedgers.dueDate,
+            })
+            .from(studentFeeLedgers)
+            .innerJoin(students, eq(studentFeeLedgers.studentId, students.id))
+            .where(inArray(studentFeeLedgers.status, ['pending', 'partial', 'overdue']))
+        : await db
+            .select({
+              ledgerId: studentFeeLedgers.id,
+              studentId: students.id,
+              studentName: students.fullName,
+              parentName: students.parentName,
+              parentPhone: students.parentPhone,
+              feeTitle: studentFeeLedgers.title,
+              amountDueMinorUnits: studentFeeLedgers.amountDueMinorUnits,
+              amountPaidMinorUnits: studentFeeLedgers.amountPaidMinorUnits,
+              dueDate: studentFeeLedgers.dueDate,
+            })
+            .from(studentFeeLedgers)
+            .innerJoin(students, eq(studentFeeLedgers.studentId, students.id))
+            .where(inArray(studentFeeLedgers.id, input.ledgerIds ?? []));
+
+      const unpaidTargets = targetLedgers.filter(
+        (t) => t.amountDueMinorUnits > t.amountPaidMinorUnits,
+      );
+      if (unpaidTargets.length === 0) {
+        return { dispatchedCount: 0, logs: [] };
+      }
+
+      const valuesToInsert: Array<typeof feeReminderLogs.$inferInsert> = [];
+      const metaByIndex: Array<{
+        studentName: string;
+        parentName: string;
+        parentPhone: string;
+        feeTitle: string;
+      }> = [];
+
+      for (const t of unpaidTargets) {
+        const balanceRupees = ((t.amountDueMinorUnits - t.amountPaidMinorUnits) / 100).toFixed(2);
+        const msg =
+          input.message?.trim() ||
+          `Fee Due Reminder: ₹${balanceRupees} is pending for ${t.studentName} (${t.feeTitle}, due ${t.dueDate}). Please pay promptly.`;
+
+        for (const ch of input.channels) {
+          valuesToInsert.push({
+            ledgerId: t.ledgerId,
+            studentId: t.studentId,
+            channel: ch,
+            status: ch === 'ivr_call' || ch === 'call' ? 'queued' : 'sent',
+            message: msg,
+            recipientPhone: t.parentPhone,
+            sentByUserId: actorUserId,
+            paymentLink: `/parent/fees`,
+          });
+          metaByIndex.push({
+            studentName: t.studentName,
+            parentName: t.parentName,
+            parentPhone: t.parentPhone,
+            feeTitle: t.feeTitle,
+          });
+        }
+      }
+
+      const inserted = await db.insert(feeReminderLogs).values(valuesToInsert).returning();
+
+      return {
+        dispatchedCount: inserted.length,
+        logs: inserted.map((row, idx) => ({
+          id: row.id,
+          ledgerId: row.ledgerId,
+          studentId: row.studentId,
+          studentName: metaByIndex[idx]?.studentName ?? 'Student',
+          parentName: metaByIndex[idx]?.parentName ?? 'Parent',
+          parentPhone: row.recipientPhone ?? metaByIndex[idx]?.parentPhone ?? '',
+          feeTitle: metaByIndex[idx]?.feeTitle ?? 'Fee',
+          channel: row.channel,
+          status: row.status,
+          message: row.message ?? null,
+          sentByUserId: row.sentByUserId ?? null,
+          triggeredAt: row.triggeredAt.toISOString(),
+        })),
+      };
+    });
+  }
+
+  async listFeeReminders(tenant: TenantContext): Promise<FeeReminderLogItem[]> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const rows = await db
+        .select({
+          id: feeReminderLogs.id,
+          ledgerId: feeReminderLogs.ledgerId,
+          studentId: feeReminderLogs.studentId,
+          studentName: students.fullName,
+          parentName: students.parentName,
+          parentPhone: students.parentPhone,
+          recipientPhone: feeReminderLogs.recipientPhone,
+          feeTitle: studentFeeLedgers.title,
+          channel: feeReminderLogs.channel,
+          status: feeReminderLogs.status,
+          message: feeReminderLogs.message,
+          sentByUserId: feeReminderLogs.sentByUserId,
+          triggeredAt: feeReminderLogs.triggeredAt,
+        })
+        .from(feeReminderLogs)
+        .innerJoin(students, eq(feeReminderLogs.studentId, students.id))
+        .innerJoin(studentFeeLedgers, eq(feeReminderLogs.ledgerId, studentFeeLedgers.id))
+        .orderBy(desc(feeReminderLogs.triggeredAt))
+        .limit(200);
 
       return rows.map((r) => ({
-        ...r,
-        balanceMinorUnits: Math.max(0, r.amountDueMinorUnits - r.amountPaidMinorUnits),
+        id: r.id,
+        ledgerId: r.ledgerId,
+        studentId: r.studentId,
+        studentName: r.studentName,
+        parentName: r.parentName,
+        parentPhone: r.recipientPhone ?? r.parentPhone,
+        feeTitle: r.feeTitle,
+        channel: r.channel,
+        status: r.status,
+        message: r.message ?? null,
+        sentByUserId: r.sentByUserId ?? null,
+        triggeredAt: r.triggeredAt.toISOString(),
       }));
     });
   }

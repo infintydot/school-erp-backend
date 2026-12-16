@@ -61,6 +61,13 @@ export const updateFeaturesSchema = z.object({
   ),
 });
 
+export const maintenanceNoticeSchema = z.object({
+  title: z.string().trim().min(3).max(120),
+  message: z.string().trim().min(5).max(2000),
+  severity: z.enum(['info', 'maintenance', 'critical']),
+});
+export type NoticeInput = z.infer<typeof maintenanceNoticeSchema>;
+
 export const listAuditLogsQuerySchema = z.object({
   tenantId: z.string().uuid().optional(),
   action: z.string().trim().max(100).optional(),

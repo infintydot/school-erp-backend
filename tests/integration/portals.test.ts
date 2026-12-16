@@ -26,7 +26,6 @@ const testEnv = loadEnv({
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const CLASS_ID = '22222222-2222-4222-8222-222222222222';
 const SUBJECT_ID = '33333333-3333-4333-8333-333333333333';
-const HW_ID = '44444444-4444-4444-8444-444444444444';
 const CHILD_OWNED = '55555555-5555-4555-8555-555555555551';
 const CHILD_OTHER = '55555555-5555-4555-8555-555555555552';
 const NOW = new Date();
@@ -92,41 +91,12 @@ const sessionResolver: SessionResolver = {
         session: { id: 's-par', expiresAt: new Date(Date.now() + 3_600_000) },
       };
     }
-    if (token === 'teacher') {
-      return {
-        user: {
-          id: 'u-teacher',
-          email: 'teacher@school.test',
-          name: 'Teacher',
-          image: null,
-          role: 'CLASS_TEACHER',
-          secondaryRoles: [],
-          effectiveRoles: getEffectiveRoles('CLASS_TEACHER'),
-          tenantId: TENANT_ID,
-          isActive: true,
-        },
-        session: { id: 's-tch', expiresAt: new Date(Date.now() + 3_600_000) },
-      };
-    }
     return null;
   },
 };
 
 function createMockPortalsService(): PortalsService {
   return {
-    async createHomework(_t, input, actor) {
-      return {
-        id: HW_ID,
-        classId: input.classId,
-        subjectId: input.subjectId,
-        assignedByUserId: actor,
-        title: input.title,
-        description: input.description,
-        attachmentUrl: input.attachmentUrl ?? null,
-        dueDate: input.dueDate,
-        createdAt: NOW,
-      };
-    },
     async awardBadge(_t, input, actor) {
       return {
         id: '66666666-6666-4666-8666-666666666666',
@@ -152,40 +122,6 @@ function createMockPortalsService(): PortalsService {
         classInfo: { id: CLASS_ID, gradeName: '10', section: 'A', classTeacherName: 'Meena' },
         subjectTeachers: [{ subjectId: SUBJECT_ID, subjectName: 'Maths', teacherName: 'Meena' }],
         timetable: [],
-      };
-    },
-    async getStudentHomework() {
-      return {
-        pendingCount: 1,
-        overdueCount: 1,
-        items: [
-          {
-            id: HW_ID,
-            subjectId: SUBJECT_ID,
-            subjectName: 'Maths',
-            title: 'Quadratic Exercises',
-            description: 'Solve Q1 to Q10',
-            attachmentUrl: null,
-            dueDate: '2026-07-01',
-            submissionStatus: 'pending',
-            isOverdue: true,
-            submittedAt: null,
-            teacherFeedback: null,
-          },
-        ],
-      };
-    },
-    async submitHomework(_t, _u, homeworkId, input) {
-      return {
-        id: '77777777-7777-4777-8777-777777777777',
-        homeworkId,
-        studentId: CHILD_OWNED,
-        status: 'submitted',
-        submissionText: input.submissionText ?? null,
-        attachmentUrl: input.attachmentUrl ?? null,
-        submittedAt: NOW,
-        teacherFeedback: null,
-        reviewedAt: null,
       };
     },
     async getStudentProgress() {
@@ -340,16 +276,7 @@ describe('Phase 6: Tier 3C (Student Portal) & Tier 3D (Parent Portal)', () => {
     };
 
     expect((await app.request('/api/v1/student/dashboard', { headers: studentHeaders })).status).toBe(200);
-    expect((await app.request('/api/v1/student/homework', { headers: studentHeaders })).status).toBe(200);
     expect((await app.request('/api/v1/student/progress', { headers: studentHeaders })).status).toBe(200);
-
-    // Submit homework
-    const subRes = await app.request(`/api/v1/student/homework/${HW_ID}/submit`, {
-      method: 'POST',
-      headers: studentHeaders,
-      body: JSON.stringify({ submissionText: 'Completed all 10 problems' }),
-    });
-    expect(subRes.status).toBe(200);
 
     // Post doubt
     const doubtRes = await app.request('/api/v1/student/doubts', {
@@ -410,24 +337,6 @@ describe('Phase 6: Tier 3C (Student Portal) & Tier 3D (Parent Portal)', () => {
 
     // Parent cannot access Student Portal -> 403
     expect((await app.request('/api/v1/student/dashboard', { headers: parentHeaders })).status).toBe(403);
-
-    // Teacher can create homework for Student Portal
-    const hwRes = await app.request('/api/v1/teachers/homework', {
-      method: 'POST',
-      headers: {
-        'X-Tenant-Slug': 'st-marys',
-        'x-test-session': 'teacher',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        classId: CLASS_ID,
-        subjectId: SUBJECT_ID,
-        title: 'Chapter 4 Worksheet',
-        description: 'Complete problems 1-5 in notebook.',
-        dueDate: '2026-07-22',
-      }),
-    });
-    expect(hwRes.status).toBe(201);
 
     cleanup();
   });

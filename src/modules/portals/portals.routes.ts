@@ -8,9 +8,7 @@ import {
   awardBadgeSchema,
   bookPtaSchema,
   createDoubtTicketSchema,
-  createHomeworkSchema,
   librarySearchQuerySchema,
-  submitHomeworkSchema,
 } from './portals.schemas.js';
 import type { PortalsService } from './portals.service.js';
 
@@ -29,22 +27,6 @@ export function createStudentPortalRoutes(service: PortalsService): Hono<AppEnv>
     const user = c.get('authUser')!;
     const data = await service.getStudentDashboard(tenant, user.id);
     return c.json(okResponse(data), 200);
-  });
-
-  routes.get('/homework', async (c) => {
-    const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
-    const feed = await service.getStudentHomework(tenant, user.id);
-    return c.json(okResponse(feed), 200);
-  });
-
-  routes.post('/homework/:homeworkId/submit', async (c) => {
-    const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
-    const homeworkId = uuidSchema.parse(c.req.param('homeworkId'));
-    const body = submitHomeworkSchema.parse(await c.req.json());
-    const submission = await service.submitHomework(tenant, user.id, homeworkId, body);
-    return c.json(okResponse(submission), 200);
   });
 
   routes.get('/progress', async (c) => {
@@ -155,7 +137,7 @@ export function createParentPortalRoutes(service: PortalsService): Hono<AppEnv> 
 }
 
 /**
- * Teacher/Admin endpoints that feed Homework & Gamification Badges into the Student Portal.
+ * Teacher/Admin endpoints that feed Gamification Badges into the Student Portal.
  */
 export function createTeacherPortalFeederRoutes(service: PortalsService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
@@ -163,16 +145,8 @@ export function createTeacherPortalFeederRoutes(service: PortalsService): Hono<A
   routes.use(
     '*',
     requireTenantSession(),
-    requireRoles('SCHOOL_ADMIN', 'CLASS_TEACHER', 'SUBJECT_TEACHER'),
+    requireRoles('SCHOOL_ADMIN', 'SUB_ADMIN', 'ACADEMIC_COORDINATOR', 'CLASS_TEACHER', 'SUBJECT_TEACHER'),
   );
-
-  routes.post('/homework', async (c) => {
-    const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
-    const body = createHomeworkSchema.parse(await c.req.json());
-    const hw = await service.createHomework(tenant, body, user.id);
-    return c.json(okResponse(hw), 201);
-  });
 
   routes.post('/badges', requireTenantFeature('gamification'), async (c) => {
     const tenant = c.get('tenant')!;

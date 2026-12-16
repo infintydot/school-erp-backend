@@ -232,6 +232,38 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
           responses: createdResp(),
         },
       },
+      '/api/v1/staff/{staffId}/documents': {
+        get: {
+          tags: ['Tier 2A: School Master'],
+          summary: 'List staff KYC/HR documents stored in Neon Object Storage',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'staffId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+        post: {
+          tags: ['Tier 2A: School Master'],
+          summary: 'Upload staff document (Aadhaar, PAN, certificate) to Neon Object Storage',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'staffId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: createdResp(),
+        },
+      },
+      '/api/v1/staff/{staffId}/documents/{documentId}/url': {
+        get: {
+          tags: ['Tier 2A: School Master'],
+          summary: 'Get short-lived presigned Neon Object Storage URL for staff document',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'staffId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'documentId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
       '/api/v1/students': {
         get: { tags: ['Tier 2A: School Master'], summary: 'List students (Zero-Leak DTO, zero fee fields)', parameters: [tenantHeaderParam], responses: okResp() },
         post: {
@@ -413,13 +445,90 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
         get: { tags: ['Tier 3B: Subject Teacher'], summary: 'Get syllabus completion progress', parameters: [tenantHeaderParam], responses: okResp() },
         post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Add syllabus chapter/topic', parameters: [tenantHeaderParam], responses: createdResp() },
       },
+      '/api/v1/teachers/homework': {
+        get: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'List homework with submission counts (teachers see only classes and subjects they teach)',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'classId', in: 'query', schema: { type: 'string', format: 'uuid' } },
+            { name: 'subjectId', in: 'query', schema: { type: 'string', format: 'uuid' } },
+            { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+            { name: 'pageSize', in: 'query', schema: { type: 'integer', default: 20, maximum: 50 } },
+          ],
+          responses: okResp(),
+        },
+        post: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Give homework to a class (maxMarks null = feedback only)',
+          parameters: [tenantHeaderParam],
+          requestBody: jsonBody({ classId: 'uuid', subjectId: 'uuid', title: 'Exercise 4.2', description: 'Solve Q1 to Q10', dueDate: '2027-01-15', maxMarks: 10 }),
+          responses: createdResp(),
+        },
+      },
+      '/api/v1/teachers/homework/targets': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'Class and subject pairs I can give homework to', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/teachers/homework/{homeworkId}': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'Homework with every student: submitted, late, returned, reviewed or missing', parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
+        delete: { tags: ['Tier 3B: Subject Teacher'], summary: 'Delete homework with all submissions and files', parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
+      },
+      '/api/v1/teachers/homework/{homeworkId}/submissions/{submissionId}': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'One submission with files and earlier attempts', parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'submissionId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
+      },
+      '/api/v1/teachers/homework/{homeworkId}/submissions/{submissionId}/review': {
+        put: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Review with marks and feedback, or return for correction',
+          description: "decision is 'reviewed' or 'returned' (feedback required). Returns 409 if the student has sent a newer attempt.",
+          parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'submissionId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: jsonBody({ decision: 'reviewed', attemptNumber: 1, marksObtained: 8.5, feedback: 'Good steps. Check Q7.' }),
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/homework/files/{fileId}/url': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'Temporary link (5 minutes) to a submitted file', parameters: [tenantHeaderParam, { name: 'fileId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
+      },
 
       // --- Tier 3C: Student Portal ---
       '/api/v1/student/dashboard': {
         get: { tags: ['Tier 3C: Student Portal'], summary: 'Student profile, teacher directory & timetable', parameters: [tenantHeaderParam], responses: okResp() },
       },
       '/api/v1/student/homework': {
-        get: { tags: ['Tier 3C: Student Portal'], summary: 'Subject-wise homework feed with pending/overdue alerts', parameters: [tenantHeaderParam], responses: okResp() },
+        get: { tags: ['Tier 3C: Student Portal'], summary: 'Homework feed with status, marks and teacher feedback', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/student/homework/{homeworkId}/submission': {
+        get: { tags: ['Tier 3C: Student Portal'], summary: 'My submission with files and earlier attempts (null if not submitted)', parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
+      },
+      '/api/v1/student/homework/{homeworkId}/submit': {
+        post: {
+          tags: ['Tier 3C: Student Portal'],
+          summary: 'Submit or resubmit homework',
+          description:
+            'Up to 5 PDF/PNG/JPG/WEBP files of 10 MB each. Each submit is saved as a new attempt and earlier attempts are kept. Returns 409 once the teacher has reviewed the work, or if baseAttemptNumber is out of date.',
+          parameters: [tenantHeaderParam, { name: 'homeworkId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: {
+            required: true,
+            content: {
+              'multipart/form-data': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    submissionText: { type: 'string', maxLength: 4000 },
+                    files: { type: 'array', maxItems: 5, items: { type: 'string', format: 'binary' } },
+                    keepFileIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+                    baseAttemptNumber: { type: 'integer', minimum: 0 },
+                  },
+                },
+              },
+              'application/json': { example: { submissionText: 'x = 3 or x = -2' } },
+            },
+          },
+          responses: okResp(),
+        },
+      },
+      '/api/v1/student/homework/files/{fileId}/url': {
+        get: { tags: ['Tier 3C: Student Portal'], summary: 'Temporary link (5 minutes) to one of my homework files', parameters: [tenantHeaderParam, { name: 'fileId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: okResp() },
       },
       '/api/v1/student/progress': {
         get: { tags: ['Tier 3C: Student Portal'], summary: 'Exam marks & subject-wise performance trends', parameters: [tenantHeaderParam], responses: okResp() },

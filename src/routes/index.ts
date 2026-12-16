@@ -7,6 +7,11 @@ import {
   createParentFeeRoutes,
 } from '../modules/finance/finance.routes.js';
 import type { FinanceService } from '../modules/finance/finance.service.js';
+import {
+  createStudentHomeworkRoutes,
+  createTeacherHomeworkRoutes,
+} from '../modules/homework/homework.routes.js';
+import type { HomeworkService } from '../modules/homework/homework.service.js';
 import { createOnboardingRoutes } from '../modules/onboarding/onboarding.routes.js';
 import type { OnboardingService } from '../modules/onboarding/onboarding.service.js';
 import {
@@ -22,6 +27,8 @@ import {
 import type { PortalsService } from '../modules/portals/portals.service.js';
 import { createSchoolMasterRoutes } from '../modules/school-master/school-master.routes.js';
 import type { SchoolMasterService } from '../modules/school-master/school-master.service.js';
+import { createStaffDocumentsRoutes } from '../modules/staff-documents/staff-documents.routes.js';
+import type { StaffDocumentsService } from '../modules/staff-documents/staff-documents.service.js';
 import { createSuperAdminRoutes } from '../modules/super-admin/super-admin.routes.js';
 import type { SuperAdminService } from '../modules/super-admin/super-admin.service.js';
 import { createTeachersRoutes } from '../modules/teachers/teachers.routes.js';
@@ -36,9 +43,11 @@ export interface ApiV1Deps {
   schoolMasterService: SchoolMasterService;
   teachersService: TeachersService;
   portalsService: PortalsService;
+  homeworkService: HomeworkService;
   financeService: FinanceService;
   operationsService: OperationsService;
   onboardingService: OnboardingService;
+  staffDocumentsService: StaffDocumentsService;
   paymentWebhookSecret: string;
   baseDomain: string;
 }
@@ -73,6 +82,7 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
 
   // Tier 2A: School Master Data & Academic Core
   tenantScoped.route('/', createSchoolMasterRoutes(deps.schoolMasterService));
+  tenantScoped.route('/staff/:staffId/documents', createStaffDocumentsRoutes(deps.staffDocumentsService));
 
   // Tier 2B: Finance/Fees (Exclusive Admin + Parent Digital Receipts)
   tenantScoped.route('/fees', createFinanceRoutes(deps.financeService));
@@ -82,9 +92,11 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
 
   // Tier 3A & 3B: Class Teacher & Subject Teacher Modules (Fees Strictly Hidden)
   tenantScoped.route('/teachers', createTeachersRoutes(deps.teachersService));
+  tenantScoped.route('/teachers/homework', createTeacherHomeworkRoutes(deps.homeworkService));
   tenantScoped.route('/teachers', createTeacherPortalFeederRoutes(deps.portalsService));
 
   // Tier 3C & 3D: Student & Parent PWA Portals
+  tenantScoped.route('/student/homework', createStudentHomeworkRoutes(deps.homeworkService));
   tenantScoped.route('/student', createStudentPortalRoutes(deps.portalsService));
   tenantScoped.route('/parent', createParentPortalRoutes(deps.portalsService));
   tenantScoped.route('/parent', createParentFeeRoutes(deps.financeService));

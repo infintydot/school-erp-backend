@@ -13,7 +13,8 @@ import {
 } from '../../db/schemas/tenant.schema.js';
 import { withTenantDb } from '../../db/tenant/tenant-db.js';
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
-import { BadRequestError, NotFoundError } from '../../lib/errors.js';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
+import { hasAnyPermission, type DepartmentKey, type Role } from '../../auth/roles.js';
 import { computePercentageAndBucket, type PerformanceBucket } from './bucketing.js';
 import type {
   BulkAttendanceInput,
@@ -24,9 +25,16 @@ import type {
   CreateSyllabusTopicInput,
   ListDoubtsQuery,
   ResolveDoubtInput,
+  UpdateExamInput,
   UpdatePtaAppointmentInput,
   UpdateSyllabusTopicInput,
 } from './teachers.schemas.js';
+
+export interface TeachersActor {
+  userId: string;
+  effectiveRoles: readonly Role[];
+  departmentPermissions?: readonly string[];
+}
 
 export interface BulkAttendanceSummary {
   classId: string;
@@ -117,6 +125,11 @@ export interface TeachersService {
     tenant: TenantContext,
     classId: string,
   ): Promise<Array<typeof parentBroadcasts.$inferSelect>>;
+  deleteParentBroadcast(
+    tenant: TenantContext,
+    broadcastId: string,
+    actor?: TeachersActor,
+  ): Promise<{ deleted: true; id: string }>;
   createBehaviorRating(
     tenant: TenantContext,
     input: CreateBehaviorRatingInput,
@@ -126,6 +139,11 @@ export interface TeachersService {
     tenant: TenantContext,
     studentId: string,
   ): Promise<Array<typeof behaviorRatings.$inferSelect>>;
+  deleteBehaviorRating(
+    tenant: TenantContext,
+    ratingId: string,
+    actor?: TeachersActor,
+  ): Promise<{ deleted: true; id: string }>;
   listPtaAppointments(
     tenant: TenantContext,
     filters: { classId?: string; status?: string },
@@ -143,7 +161,7 @@ export interface TeachersService {
     input: UpdatePtaAppointmentInput,
   ): Promise<typeof ptaAppointments.$inferSelect>;
 
-  // Tier 3B: Subject Teacher
+  // Tier 3B: Subject Teacher & Exam Coordinator
   createExam(
     tenant: TenantContext,
     input: CreateExamInput,
@@ -151,8 +169,18 @@ export interface TeachersService {
   ): Promise<typeof exams.$inferSelect>;
   listExams(
     tenant: TenantContext,
-    filters: { classId?: string; subjectId?: string },
+    filters: { classId?: string; subjectId?: string; examType?: string },
   ): Promise<Array<typeof exams.$inferSelect>>;
+  updateExam(
+    tenant: TenantContext,
+    examId: string,
+    input: UpdateExamInput,
+  ): Promise<typeof exams.$inferSelect>;
+  deleteExam(
+    tenant: TenantContext,
+    examId: string,
+    actor?: TeachersActor,
+  ): Promise<{ deleted: true; id: string }>;
   enterBulkMarks(
     tenant: TenantContext,
     examId: string,
@@ -193,6 +221,11 @@ export interface TeachersService {
     input: UpdateSyllabusTopicInput,
     actorUserId: string,
   ): Promise<typeof syllabusTopics.$inferSelect>;
+  deleteSyllabusTopic(
+    tenant: TenantContext,
+    topicId: string,
+    actor?: TeachersActor,
+  ): Promise<{ deleted: true; id: string }>;
 }
 
 export class PgTeachersService implements TeachersService {
@@ -397,6 +430,11 @@ export class PgTeachersService implements TeachersService {
           title: input.title,
           examType: input.examType,
           examDate: input.examDate,
+          startTime: input.startTime ?? null,
+          endTime: input.endTime ?? null,
+          roomNumber: input.roomNumber ?? null,
+          invigilatorStaffId: input.invigilatorStaffId ?? null,
+          instructions: input.instructions ?? null,
           maxMarks: input.maxMarks,
           chapterTopic: input.chapterTopic ?? null,
           createdByUserId: actorUserId,
@@ -408,17 +446,118 @@ export class PgTeachersService implements TeachersService {
 
   async listExams(
     tenant: TenantContext,
-    filters: { classId?: string; subjectId?: string },
+    filters: { classId?: string; subjectId?: string; examType?: string },
   ) {
     return withTenantDb(tenant.schemaName, (db) => {
       const conditions = [];
       if (filters.classId) conditions.push(eq(exams.classId, filters.classId));
       if (filters.subjectId) conditions.push(eq(exams.subjectId, filters.subjectId));
+      if (filters.examType) conditions.push(eq(exams.examType, filters.examType));
       return db
         .select()
         .from(exams)
         .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(desc(exams.examDate));
+        .orderBy(asc(exams.examDate), asc(exams.startTime));
+    });
+  }
+
+  async updateExam(tenant: TenantContext, examId: string, input: UpdateExamInput) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [updated] = await db
+        .update(exams)
+        .set({
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.examType !== undefined ? { examType: input.examType } : {}),
+          ...(input.examDate !== undefined ? { examDate: input.examDate } : {}),
+          ...(input.startTime !== undefined ? { startTime: input.startTime } : {}),
+          ...(input.endTime !== undefined ? { endTime: input.endTime } : {}),
+          ...(input.roomNumber !== undefined ? { roomNumber: input.roomNumber } : {}),
+          ...(input.invigilatorStaffId !== undefined
+            ? { invigilatorStaffId: input.invigilatorStaffId }
+            : {}),
+          ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
+          ...(input.maxMarks !== undefined ? { maxMarks: input.maxMarks } : {}),
+          ...(input.chapterTopic !== undefined ? { chapterTopic: input.chapterTopic } : {}),
+        })
+        .where(eq(exams.id, examId))
+        .returning();
+      if (!updated) throw new NotFoundError('Exam not found');
+      return updated;
+    });
+  }
+
+  async deleteExam(tenant: TenantContext, examId: string, actor?: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({ id: exams.id, createdByUserId: exams.createdByUserId })
+        .from(exams)
+        .where(eq(exams.id, examId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Exam not found');
+
+      if (actor) {
+        const isPrivileged = hasAnyPermission(
+          actor.effectiveRoles,
+          ['exams:manage', 'school:master:manage'],
+          actor.departmentPermissions ?? [],
+        );
+        if (!isPrivileged && existing.createdByUserId !== actor.userId) {
+          throw new ForbiddenError('You can only delete exams that you created');
+        }
+      }
+
+      await db.delete(exams).where(eq(exams.id, examId));
+      return { deleted: true as const, id: examId };
+    });
+  }
+
+  async deleteParentBroadcast(tenant: TenantContext, broadcastId: string, actor?: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({ id: parentBroadcasts.id, sentByUserId: parentBroadcasts.sentByUserId })
+        .from(parentBroadcasts)
+        .where(eq(parentBroadcasts.id, broadcastId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Broadcast not found');
+
+      if (actor) {
+        const isPrivileged = hasAnyPermission(
+          actor.effectiveRoles,
+          ['school:master:manage', 'school:teachers:manage'],
+          actor.departmentPermissions ?? [],
+        );
+        if (!isPrivileged && existing.sentByUserId !== actor.userId) {
+          throw new ForbiddenError('You can only delete your own broadcasts');
+        }
+      }
+
+      await db.delete(parentBroadcasts).where(eq(parentBroadcasts.id, broadcastId));
+      return { deleted: true as const, id: broadcastId };
+    });
+  }
+
+  async deleteBehaviorRating(tenant: TenantContext, ratingId: string, actor?: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({ id: behaviorRatings.id, ratedByUserId: behaviorRatings.ratedByUserId })
+        .from(behaviorRatings)
+        .where(eq(behaviorRatings.id, ratingId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Behavior rating not found');
+
+      if (actor) {
+        const isPrivileged = hasAnyPermission(
+          actor.effectiveRoles,
+          ['school:master:manage', 'school:teachers:manage'],
+          actor.departmentPermissions ?? [],
+        );
+        if (!isPrivileged && existing.ratedByUserId !== actor.userId) {
+          throw new ForbiddenError('You can only delete behavior ratings that you created');
+        }
+      }
+
+      await db.delete(behaviorRatings).where(eq(behaviorRatings.id, ratingId));
+      return { deleted: true as const, id: ratingId };
     });
   }
 
@@ -685,6 +824,31 @@ export class PgTeachersService implements TeachersService {
         throw new NotFoundError('Syllabus topic not found');
       }
       return updated;
+    });
+  }
+
+  async deleteSyllabusTopic(tenant: TenantContext, topicId: string, actor?: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [existing] = await db
+        .select({ id: syllabusTopics.id, updatedByUserId: syllabusTopics.updatedByUserId })
+        .from(syllabusTopics)
+        .where(eq(syllabusTopics.id, topicId))
+        .limit(1);
+      if (!existing) throw new NotFoundError('Syllabus topic not found');
+
+      if (actor) {
+        const isPrivileged = hasAnyPermission(
+          actor.effectiveRoles,
+          ['school:master:manage', 'school:academics:manage'],
+          actor.departmentPermissions ?? [],
+        );
+        if (!isPrivileged && existing.updatedByUserId !== actor.userId) {
+          throw new ForbiddenError('You can only delete syllabus topics that you created');
+        }
+      }
+
+      await db.delete(syllabusTopics).where(eq(syllabusTopics.id, topicId));
+      return { deleted: true as const, id: topicId };
     });
   }
 }

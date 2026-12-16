@@ -28,9 +28,7 @@ import type {
   AwardBadgeInput,
   BookPtaInput,
   CreateDoubtTicketInput,
-  CreateHomeworkInput,
   LibrarySearchQuery,
-  SubmitHomeworkInput,
 } from './portals.schemas.js';
 
 export interface StudentDashboardView {
@@ -61,24 +59,6 @@ export interface StudentDashboardView {
     roomNumber: string | null;
     subjectName: string;
     teacherName: string;
-  }>;
-}
-
-export interface StudentHomeworkFeed {
-  pendingCount: number;
-  overdueCount: number;
-  items: Array<{
-    id: string;
-    subjectId: string;
-    subjectName: string;
-    title: string;
-    description: string;
-    attachmentUrl: string | null;
-    dueDate: string;
-    submissionStatus: 'pending' | 'submitted' | 'late' | 'reviewed';
-    isOverdue: boolean;
-    submittedAt: string | null;
-    teacherFeedback: string | null;
   }>;
 }
 
@@ -164,11 +144,6 @@ export interface ParentAttendanceActivityReport {
 
 export interface PortalsService {
   // Teacher/Admin feeders
-  createHomework(
-    tenant: TenantContext,
-    input: CreateHomeworkInput,
-    actorUserId: string,
-  ): Promise<typeof homeworkAssignments.$inferSelect>;
   awardBadge(
     tenant: TenantContext,
     input: AwardBadgeInput,
@@ -177,13 +152,6 @@ export interface PortalsService {
 
   // Tier 3C: Student Portal
   getStudentDashboard(tenant: TenantContext, studentAuthUserId: string): Promise<StudentDashboardView>;
-  getStudentHomework(tenant: TenantContext, studentAuthUserId: string): Promise<StudentHomeworkFeed>;
-  submitHomework(
-    tenant: TenantContext,
-    studentAuthUserId: string,
-    homeworkId: string,
-    input: SubmitHomeworkInput,
-  ): Promise<typeof homeworkSubmissions.$inferSelect>;
   getStudentProgress(tenant: TenantContext, studentAuthUserId: string): Promise<StudentProgressView>;
   createStudentDoubt(
     tenant: TenantContext,
@@ -270,24 +238,6 @@ function todayIsoDate(): string {
 
 export class PgPortalsService implements PortalsService {
   // --- Teacher/Admin Feeders ---
-
-  async createHomework(tenant: TenantContext, input: CreateHomeworkInput, actorUserId: string) {
-    return withTenantDb(tenant.schemaName, async (db) => {
-      const [created] = await db
-        .insert(homeworkAssignments)
-        .values({
-          classId: input.classId,
-          subjectId: input.subjectId,
-          assignedByUserId: actorUserId,
-          title: input.title,
-          description: input.description,
-          attachmentUrl: input.attachmentUrl ?? null,
-          dueDate: input.dueDate,
-        })
-        .returning();
-      return created!;
-    });
-  }
 
   async awardBadge(tenant: TenantContext, input: AwardBadgeInput, actorUserId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
@@ -381,125 +331,6 @@ export class PgPortalsService implements PortalsService {
         subjectTeachers,
         timetable,
       };
-    });
-  }
-
-  async getStudentHomework(
-    tenant: TenantContext,
-    studentAuthUserId: string,
-  ): Promise<StudentHomeworkFeed> {
-    return withTenantDb(tenant.schemaName, async (db) => {
-      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
-      if (!student.classId) {
-        return { pendingCount: 0, overdueCount: 0, items: [] };
-      }
-
-      const today = todayIsoDate();
-      const rows = await db
-        .select({
-          id: homeworkAssignments.id,
-          subjectId: homeworkAssignments.subjectId,
-          subjectName: subjects.name,
-          title: homeworkAssignments.title,
-          description: homeworkAssignments.description,
-          attachmentUrl: homeworkAssignments.attachmentUrl,
-          dueDate: homeworkAssignments.dueDate,
-          submissionStatus: homeworkSubmissions.status,
-          submittedAt: homeworkSubmissions.submittedAt,
-          teacherFeedback: homeworkSubmissions.teacherFeedback,
-        })
-        .from(homeworkAssignments)
-        .innerJoin(subjects, eq(homeworkAssignments.subjectId, subjects.id))
-        .leftJoin(
-          homeworkSubmissions,
-          and(
-            eq(homeworkSubmissions.homeworkId, homeworkAssignments.id),
-            eq(homeworkSubmissions.studentId, student.id),
-          ),
-        )
-        .where(eq(homeworkAssignments.classId, student.classId))
-        .orderBy(desc(homeworkAssignments.dueDate))
-        .limit(50);
-
-      let pendingCount = 0;
-      let overdueCount = 0;
-
-      const items = rows.map((row) => {
-        const status = (row.submissionStatus ?? 'pending') as
-          | 'pending'
-          | 'submitted'
-          | 'late'
-          | 'reviewed';
-        const isPending = status === 'pending';
-        const isOverdue = isPending && row.dueDate < today;
-        if (isPending) pendingCount += 1;
-        if (isOverdue) overdueCount += 1;
-
-        return {
-          id: row.id,
-          subjectId: row.subjectId,
-          subjectName: row.subjectName,
-          title: row.title,
-          description: row.description,
-          attachmentUrl: row.attachmentUrl,
-          dueDate: row.dueDate,
-          submissionStatus: status,
-          isOverdue,
-          submittedAt: row.submittedAt ? row.submittedAt.toISOString() : null,
-          teacherFeedback: row.teacherFeedback ?? null,
-        };
-      });
-
-      return { pendingCount, overdueCount, items };
-    });
-  }
-
-  async submitHomework(
-    tenant: TenantContext,
-    studentAuthUserId: string,
-    homeworkId: string,
-    input: SubmitHomeworkInput,
-  ) {
-    return withTenantDb(tenant.schemaName, async (db) => {
-      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
-      const [hw] = await db
-        .select()
-        .from(homeworkAssignments)
-        .where(eq(homeworkAssignments.id, homeworkId))
-        .limit(1);
-
-      if (!hw) {
-        throw new NotFoundError('Homework assignment not found');
-      }
-      if (hw.classId !== student.classId) {
-        throw new ForbiddenError('This homework assignment is not for your class');
-      }
-
-      const now = new Date();
-      const status = todayIsoDate() > hw.dueDate ? 'late' : 'submitted';
-
-      const [saved] = await db
-        .insert(homeworkSubmissions)
-        .values({
-          homeworkId,
-          studentId: student.id,
-          status,
-          submissionText: input.submissionText ?? null,
-          attachmentUrl: input.attachmentUrl ?? null,
-          submittedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [homeworkSubmissions.homeworkId, homeworkSubmissions.studentId],
-          set: {
-            status,
-            submissionText: sql`excluded.submission_text`,
-            attachmentUrl: sql`excluded.attachment_url`,
-            submittedAt: now,
-          },
-        })
-        .returning();
-
-      return saved!;
     });
   }
 
@@ -822,7 +653,7 @@ export class PgPortalsService implements PortalsService {
           ? db
               .select({
                 id: homeworkAssignments.id,
-                submissionId: homeworkSubmissions.id,
+                submissionStatus: homeworkSubmissions.status,
               })
               .from(homeworkAssignments)
               .leftJoin(
@@ -836,7 +667,9 @@ export class PgPortalsService implements PortalsService {
           : Promise.resolve([]),
       ]);
 
-      const pendingHomeworkCount = hwRows.filter((h) => !h.submissionId).length;
+      const pendingHomeworkCount = hwRows.filter(
+        (h) => !h.submissionStatus || h.submissionStatus === 'returned',
+      ).length;
 
       return {
         child: {
@@ -934,7 +767,21 @@ export class PgPortalsService implements PortalsService {
         db
           .select()
           .from(announcements)
-          .where(inArray(announcements.targetAudience, ['all', 'parents']))
+          .where(
+            and(
+              inArray(announcements.targetAudience, ['all', 'parents']),
+              or(
+                sql`${announcements.expiresAt} IS NULL`,
+                sql`${announcements.expiresAt} > NOW()`,
+              ),
+              child.classId
+                ? or(
+                    sql`${announcements.targetClassId} IS NULL`,
+                    eq(announcements.targetClassId, child.classId),
+                  )
+                : sql`${announcements.targetClassId} IS NULL`,
+            ),
+          )
           .orderBy(desc(announcements.publishedAt))
           .limit(30),
       ]);

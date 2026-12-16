@@ -7,6 +7,7 @@ import {
   auditLogDto,
   listAuditLogsQuerySchema,
   listTenantsQuerySchema,
+  maintenanceNoticeSchema,
   onboardSchoolSchema,
   subscriptionDto,
   tenantDetailDto,
@@ -58,7 +59,7 @@ export function createSuperAdminRoutes(service: SuperAdminService): Hono<AppEnv>
     const query = listTenantsQuerySchema.parse(c.req.query());
     const result = await service.listTenants(query);
     return c.json(
-      okResponse(toDtoList(tenantSummaryDto, result.items), { pagination: result.pagination }),
+      okResponse(toDtoList(tenantSummaryDto.extend({ subscription: subscriptionDto.nullable().optional() }), result.items), { pagination: result.pagination }),
       200,
     );
   });
@@ -99,6 +100,16 @@ export function createSuperAdminRoutes(service: SuperAdminService): Hono<AppEnv>
     const body = updateTenantStatusSchema.parse(await c.req.json());
     const updated = await service.updateTenantStatus(tenantId, body, extractActorMeta(c));
     return c.json(okResponse(toDto(tenantSummaryDto, updated)), 200);
+  });
+
+  /**
+   * DELETE /api/v1/super-admin/tenants/:tenantId
+   * Permanently deletes a school tenant, its isolated schema, and all associated accounts.
+   */
+  routes.delete('/tenants/:tenantId', async (c) => {
+    const tenantId = uuidParamSchema.parse(c.req.param('tenantId'));
+    const result = await service.deleteTenant(tenantId, extractActorMeta(c));
+    return c.json(okResponse(result), 200);
   });
 
   /**
@@ -160,6 +171,21 @@ export function createSuperAdminRoutes(service: SuperAdminService): Hono<AppEnv>
       okResponse(toDtoList(auditLogDto, result.items), { pagination: result.pagination }),
       200,
     );
+  });
+
+  const noticeDto = (event: { id: string; createdAt: string; metadata: Record<string, unknown> }) => ({
+    id: event.id, createdAt: event.createdAt, ...maintenanceNoticeSchema.parse(event.metadata),
+  });
+
+  routes.get('/maintenance-notices', async c => {
+    const result = await service.listAuditLogs({ page: 1, limit: 50, action: 'platform.notice.published' });
+    return c.json(okResponse(result.items.filter(row => row.action === 'platform.notice.published').map(noticeDto)));
+  });
+
+  routes.post('/maintenance-notices', async c => {
+    const input = maintenanceNoticeSchema.parse(await c.req.json());
+    const event = await service.publishNotice(input, extractActorMeta(c));
+    return c.json(okResponse(noticeDto(event)), 201);
   });
 
   return routes;

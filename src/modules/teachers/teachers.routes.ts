@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { okResponse } from '../../lib/dto.js';
-import { requirePermission, requireTenantSession } from '../../middleware/auth.js';
+import { requireAnyPermission, requirePermission, requireTenantSession } from '../../middleware/auth.js';
 import type { AppEnv } from '../../types/hono.js';
 import {
   bulkAttendanceSchema,
@@ -13,6 +13,7 @@ import {
   getAttendanceQuerySchema,
   listDoubtsQuerySchema,
   resolveDoubtSchema,
+  updateExamSchema,
   updatePtaAppointmentSchema,
   updateSyllabusTopicSchema,
 } from './teachers.schemas.js';
@@ -68,6 +69,22 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     return c.json(okResponse(rows), 200);
   });
 
+  routes.delete(
+    '/broadcasts/:broadcastId',
+    requireAnyPermission('parent_broadcast:send', 'school:teachers:manage', 'school:master:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const user = c.get('authUser')!;
+      const broadcastId = uuidSchema.parse(c.req.param('broadcastId'));
+      const result = await service.deleteParentBroadcast(tenant, broadcastId, {
+        userId: user.id,
+        effectiveRoles: user.effectiveRoles,
+        departmentPermissions: user.departmentPermissions,
+      });
+      return c.json(okResponse(result), 200);
+    },
+  );
+
   /**
    * POST/GET /api/v1/teachers/behavior
    * 5-star discipline, conduct, sports & extracurricular ratings.
@@ -86,6 +103,22 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const rows = await service.listStudentBehaviorRatings(tenant, studentId);
     return c.json(okResponse(rows), 200);
   });
+
+  routes.delete(
+    '/behavior/:ratingId',
+    requireAnyPermission('behavior:rate', 'school:teachers:manage', 'school:master:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const user = c.get('authUser')!;
+      const ratingId = uuidSchema.parse(c.req.param('ratingId'));
+      const result = await service.deleteBehaviorRating(tenant, ratingId, {
+        userId: user.id,
+        effectiveRoles: user.effectiveRoles,
+        departmentPermissions: user.departmentPermissions,
+      });
+      return c.json(okResponse(result), 200);
+    },
+  );
 
   /**
    * GET/PATCH /api/v1/teachers/pta
@@ -108,10 +141,10 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
   });
 
   // =========================================================================
-  // Tier 3B: Subject Teacher Routes (Fees Strictly Hidden)
+  // Tier 3B: Subject Teacher & Exam Coordinator Routes (Fees Strictly Hidden)
   // =========================================================================
 
-  routes.post('/exams', requirePermission('marks:enter'), async (c) => {
+  routes.post('/exams', requireAnyPermission('marks:enter', 'exams:manage'), async (c) => {
     const tenant = c.get('tenant')!;
     const user = c.get('authUser')!;
     const body = createExamSchema.parse(await c.req.json());
@@ -119,12 +152,42 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     return c.json(okResponse(created), 201);
   });
 
-  routes.get('/exams', requirePermission('marks:read'), async (c) => {
+  routes.get('/exams', requireAnyPermission('marks:read', 'exams:manage'), async (c) => {
     const tenant = c.get('tenant')!;
     const classId = optionalUuidSchema.parse(c.req.query('classId'));
     const subjectId = optionalUuidSchema.parse(c.req.query('subjectId'));
-    const rows = await service.listExams(tenant, { classId, subjectId });
+    const examType = c.req.query('examType');
+    const rows = await service.listExams(tenant, { classId, subjectId, examType });
     return c.json(okResponse(rows), 200);
+  });
+
+  routes.get('/exams/timetable', async (c) => {
+    const tenant = c.get('tenant')!;
+    const classId = optionalUuidSchema.parse(c.req.query('classId'));
+    const subjectId = optionalUuidSchema.parse(c.req.query('subjectId'));
+    const examType = c.req.query('examType');
+    const rows = await service.listExams(tenant, { classId, subjectId, examType });
+    return c.json(okResponse(rows), 200);
+  });
+
+  routes.patch('/exams/:examId', requireAnyPermission('exams:manage', 'marks:enter'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const body = updateExamSchema.parse(await c.req.json());
+    const updated = await service.updateExam(tenant, examId, body);
+    return c.json(okResponse(updated), 200);
+  });
+
+  routes.delete('/exams/:examId', requireAnyPermission('exams:manage', 'marks:enter'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const result = await service.deleteExam(tenant, examId, {
+      userId: user.id,
+      effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
+    });
+    return c.json(okResponse(result), 200);
   });
 
   /**
@@ -199,6 +262,22 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const updated = await service.updateSyllabusTopic(tenant, topicId, body, user.id);
     return c.json(okResponse(updated), 200);
   });
+
+  routes.delete(
+    '/syllabus/:topicId',
+    requireAnyPermission('syllabus:manage', 'school:academics:manage', 'school:master:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const user = c.get('authUser')!;
+      const topicId = uuidSchema.parse(c.req.param('topicId'));
+      const result = await service.deleteSyllabusTopic(tenant, topicId, {
+        userId: user.id,
+        effectiveRoles: user.effectiveRoles,
+        departmentPermissions: user.departmentPermissions,
+      });
+      return c.json(okResponse(result), 200);
+    },
+  );
 
   return routes;
 }

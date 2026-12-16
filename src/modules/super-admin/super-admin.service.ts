@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
-import { and, count, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { getSaasDb, type SaasDb } from '../../db/client.js';
 import {
   authAccounts,
@@ -13,13 +13,14 @@ import {
   type SubscriptionRow,
   type TenantRow,
 } from '../../db/schemas/saas.schema.js';
-import { provisionTenantSchema } from '../../db/tenant/provisioner.js';
+import { dropTenantSchema, provisionTenantSchema } from '../../db/tenant/provisioner.js';
 import { normalizeTenantSlug, toTenantSchemaName } from '../../db/tenant/schema-name.js';
 import type { PgTenantRepository } from '../../db/tenant/tenant-lookup.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../lib/errors.js';
 import { PgGlobalAuditLogger, type AuditLogger } from './audit.service.js';
 import { DEFAULT_PLAN_FEATURES, SAAS_FEATURE_KEYS, type SaasFeatureKey } from './features.catalog.js';
 import type {
+  NoticeInput,
   ListAuditLogsQuery,
   ListTenantsQuery,
   OnboardSchoolInput,
@@ -124,6 +125,7 @@ export interface SerializedAuditLog {
 }
 
 export interface SuperAdminService {
+  publishNotice(input: NoticeInput, actor: ActorMeta): Promise<SerializedAuditLog>;
   getPlatformOverview(): Promise<PlatformOverview>;
   listTenants(query: ListTenantsQuery): Promise<PaginatedResult<SerializedTenant>>;
   getTenantById(tenantId: string): Promise<SerializedTenantDetail>;
@@ -133,6 +135,10 @@ export interface SuperAdminService {
     input: UpdateTenantStatusInput,
     actor: ActorMeta,
   ): Promise<SerializedTenant>;
+  deleteTenant(
+    tenantId: string,
+    actor: ActorMeta,
+  ): Promise<{ deleted: true; id: string; slug: string; name: string }>;
   upsertSubscription(
     tenantId: string,
     input: UpsertSubscriptionInput,
@@ -330,9 +336,15 @@ export class PgSuperAdminService implements SuperAdminService {
       db.select({ total: count() }).from(tenants).where(whereClause),
     ]);
 
+    const plans = rows.length ? await db
+      .selectDistinctOn([subscriptions.tenantId])
+      .from(subscriptions)
+      .where(inArray(subscriptions.tenantId, rows.map(row => row.id)))
+      .orderBy(subscriptions.tenantId, desc(subscriptions.updatedAt), desc(subscriptions.id)) : [];
+    const bySchool = new Map(plans.map(plan => [plan.tenantId, serializeSubscription(plan)]));
     const total = Number(totalRes[0]?.total ?? 0);
     return {
-      items: rows.map(serializeTenant),
+      items: rows.map(row => ({ ...serializeTenant(row), subscription: bySchool.get(row.id) ?? null })),
       pagination: {
         page: query.page,
         limit: query.limit,
@@ -602,6 +614,55 @@ export class PgSuperAdminService implements SuperAdminService {
     return serializeTenant(updated);
   }
 
+  async deleteTenant(
+    tenantId: string,
+    actor: ActorMeta,
+  ): Promise<{ deleted: true; id: string; slug: string; name: string }> {
+    const db = this.dbProvider();
+    const [tenant] = await db
+      .select()
+      .from(tenants)
+      .where(eq(tenants.id, tenantId))
+      .limit(1);
+
+    if (!tenant) {
+      throw new NotFoundError('School tenant not found');
+    }
+
+    // 1. Permanently drop the isolated school PostgreSQL schema first
+    await dropTenantSchema(tenant.schemaName);
+
+    // 2. Delete tenant record (cascades to subscriptions, feature flags, auth_users -> sessions/accounts)
+    await db.delete(tenants).where(eq(tenants.id, tenant.id));
+
+    this.tenantCacheInvalidator?.(tenant.slug, tenant.customDomain);
+
+    await this.auditLogger.record({
+      tenantId: null,
+      actorId: actor.actorId,
+      actorRole: actor.actorRole,
+      action: 'TENANT_DELETED',
+      resource: `/api/v1/super-admin/tenants/${tenant.id}`,
+      statusCode: 200,
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+      requestId: actor.requestId,
+      metadata: {
+        deletedTenantId: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        schemaName: tenant.schemaName,
+      },
+    });
+
+    return {
+      deleted: true,
+      id: tenant.id,
+      slug: tenant.slug,
+      name: tenant.name,
+    };
+  }
+
   async upsertSubscription(
     tenantId: string,
     input: UpsertSubscriptionInput,
@@ -837,6 +898,26 @@ export class PgSuperAdminService implements SuperAdminService {
     });
 
     return this.getTenantFeatures(tenantId);
+  }
+
+  async publishNotice(input: NoticeInput, actor: ActorMeta): Promise<SerializedAuditLog> {
+    // Record the publication and every school copy atomically so retries cannot
+    // leave a partially notified set of schools when a schema is unavailable.
+    return this.dbProvider().transaction(async tx => {
+      const schools = await tx.select({ schema: tenants.schemaName }).from(tenants)
+        .where(eq(tenants.status, 'active'));
+      if (!schools.length) throw new BadRequestError('There are no active schools to notify.');
+      for (const school of schools) {
+        await tx.execute(sql`INSERT INTO ${sql.identifier(school.schema)}.announcements
+          (title, body, category, target_audience, published_by_user_id)
+          VALUES (${input.title}, ${input.message}, ${input.severity === 'critical' ? 'urgent' : 'general'}, 'all', ${actor.actorId})`);
+      }
+      const [event] = await tx.insert(globalAuditLogs).values({
+        ...actor, action: 'platform.notice.published', resource: 'maintenance-notices',
+        statusCode: 201, metadata: { ...input, schoolCount: schools.length },
+      }).returning();
+      return serializeAuditLog(event!);
+    });
   }
 
   async listAuditLogs(query: ListAuditLogsQuery): Promise<PaginatedResult<SerializedAuditLog>> {

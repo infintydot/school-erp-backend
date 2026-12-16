@@ -9,7 +9,12 @@ import {
   authUsers,
   authVerifications,
 } from '../db/schemas/saas.schema.js';
-import { getEffectiveRoles, isValidRole, type Role } from './roles.js';
+import {
+  getEffectiveRoles,
+  isValidRole,
+  isValidSubAdminGrant,
+  type Role,
+} from './roles.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -19,6 +24,7 @@ export interface AuthenticatedUser {
   role: Role;
   secondaryRoles: Role[];
   effectiveRoles: Role[];
+  departmentPermissions?: string[];
   tenantId: string | null;
   isActive: boolean;
 }
@@ -77,6 +83,12 @@ export function createBetterAuth(env: Env, db: SaasDb = getSaasDb()) {
           input: false, // Never allow self-assignment of role via public sign-up payload
         },
         secondaryRoles: {
+          type: 'string[]',
+          required: false,
+          defaultValue: [],
+          input: false,
+        },
+        departmentPermissions: {
           type: 'string[]',
           required: false,
           defaultValue: [],
@@ -152,6 +164,11 @@ export function createBetterAuthSessionResolver(auth: BetterAuthInstance): Sessi
       const rawSecondary = Array.isArray(rawUser.secondaryRoles)
         ? rawUser.secondaryRoles.filter((r): r is Role => typeof r === 'string' && isValidRole(r))
         : [];
+      const rawDepartmentPermissions = Array.isArray(rawUser.departmentPermissions)
+        ? rawUser.departmentPermissions.filter(
+            (d): d is string => typeof d === 'string' && isValidSubAdminGrant(d),
+          )
+        : [];
       const effectiveRoles = getEffectiveRoles(rawRole, rawSecondary);
 
       return {
@@ -163,6 +180,7 @@ export function createBetterAuthSessionResolver(auth: BetterAuthInstance): Sessi
           role: rawRole,
           secondaryRoles: rawSecondary,
           effectiveRoles,
+          departmentPermissions: rawDepartmentPermissions,
           tenantId: typeof rawUser.tenantId === 'string' ? rawUser.tenantId : null,
           isActive: rawUser.isActive !== false,
         },

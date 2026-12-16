@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { okResponse, toDto, toDtoList } from '../../lib/dto.js';
 import {
-  requirePermission,
+  requireAnyPermission,
+  requireImportantDelete,
   requireRoles,
   requireTenantSession,
 } from '../../middleware/auth.js';
@@ -51,7 +52,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
   // --- Authenticated Admin & Class Teacher Management Endpoints ---
 
   const managed = new Hono<AppEnv>();
-  managed.use('*', requireTenantSession(), requireRoles('SCHOOL_ADMIN', 'CLASS_TEACHER'));
+  managed.use('*', requireTenantSession(), requireRoles('SCHOOL_ADMIN', 'SUB_ADMIN', 'CLASS_TEACHER'));
 
   managed.post('/invites', async (c) => {
     const tenant = c.get('tenant')!;
@@ -84,6 +85,17 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     });
     return c.json(okResponse(toDto(onboardingInviteDto, revoked)), 200);
   });
+
+  managed.delete(
+    '/invites/:inviteId',
+    requireImportantDelete('school:master:manage', 'school:students:manage', 'school:teachers:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const inviteId = uuidSchema.parse(c.req.param('inviteId'));
+      const result = await service.deleteInvite(tenant, inviteId);
+      return c.json(okResponse(result), 200);
+    },
+  );
 
   managed.get('/requests', async (c) => {
     const tenant = c.get('tenant')!;
@@ -121,19 +133,27 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
 
   // --- CSV Bulk Import Endpoints (SCHOOL_ADMIN Only) ---
 
-  managed.post('/bulk/staff', requirePermission('school:master:manage'), async (c) => {
-    const tenant = c.get('tenant')!;
-    const body = bulkStaffImportSchema.parse(await c.req.json());
-    const result = await service.bulkImportStaff(tenant, body);
-    return c.json(okResponse(result), 200);
-  });
+  managed.post(
+    '/bulk/staff',
+    requireAnyPermission('school:master:manage', 'school:teachers:manage', 'school:hr:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const body = bulkStaffImportSchema.parse(await c.req.json());
+      const result = await service.bulkImportStaff(tenant, body);
+      return c.json(okResponse(result), 200);
+    },
+  );
 
-  managed.post('/bulk/students', requirePermission('school:master:manage'), async (c) => {
-    const tenant = c.get('tenant')!;
-    const body = bulkStudentsImportSchema.parse(await c.req.json());
-    const result = await service.bulkImportStudents(tenant, body);
-    return c.json(okResponse(result), 200);
-  });
+  managed.post(
+    '/bulk/students',
+    requireAnyPermission('school:master:manage', 'school:students:manage'),
+    async (c) => {
+      const tenant = c.get('tenant')!;
+      const body = bulkStudentsImportSchema.parse(await c.req.json());
+      const result = await service.bulkImportStudents(tenant, body);
+      return c.json(okResponse(result), 200);
+    },
+  );
 
   routes.route('/', managed);
 

@@ -15,6 +15,13 @@
       "when": 1796531157803,
       "tag": "0001_remarkable_absorbing_man",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797389260117,
+      "tag": "0002_foamy_star_brand",
+      "breakpoints": true
     }
   ]
 }

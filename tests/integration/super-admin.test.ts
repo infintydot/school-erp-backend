@@ -132,6 +132,14 @@ function createMockSuperAdminService(): SuperAdminService {
       tenantState.features = { ...tenantState.features, ...input.features };
       return tenantState.features;
     },
+    async publishNotice(input, actor) {
+      return {
+        id: TENANT_ID, createdAt: new Date().toISOString(), metadata: { ...input },
+        actorId: actor.actorId, actorRole: actor.actorRole, tenantId: null,
+        action: 'platform.notice.published', resource: 'maintenance-notices', statusCode: 201,
+        ipAddress: null, requestId: null,
+      };
+    },
     async listAuditLogs(query) {
       return {
         items: [
@@ -285,6 +293,15 @@ describe('Phase 3: Super Admin (Tier 1 SaaS Control Panel)', () => {
       'x-test-session': 'super',
       'content-type': 'application/json',
     };
+
+    const notice = { title: 'Test maintenance', message: 'Test message', severity: 'info' };
+    const post = (headers: Record<string, string>) => app.request('/api/v1/super-admin/maintenance-notices', {
+      method: 'POST', headers, body: JSON.stringify(notice),
+    });
+    expect((await post({})).status).toBe(401);
+    const posted = await post(superHeaders);
+    expect(posted.status).toBe(201);
+    expect(await posted.json()).toMatchObject({ data: notice });
 
     // Suspend school
     const suspendRes = await app.request(`/api/v1/super-admin/tenants/${TENANT_ID}/status`, {

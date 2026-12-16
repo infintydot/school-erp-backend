@@ -1,7 +1,28 @@
 import { z } from 'zod';
+import {
+  DEPARTMENT_KEYS,
+  isValidSubAdminGrant,
+  STAFF_ROLES,
+} from '../../auth/roles.js';
 
 const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
 const time24Regex = /^([01]\d|2[0-3]):[0-5]\d$/;
+const aadhaarRegex = /^\d{12}$/;
+const panRegex = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
+export function maskAadhaar(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length !== 12) return null;
+  return `XXXX-XXXX-${digits.slice(8)}`;
+}
+
+export function maskPan(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper.length !== 10) return null;
+  return `${upper.slice(0, 5)}****${upper.slice(9)}`;
+}
 
 // --- Academic Years ---
 
@@ -60,7 +81,11 @@ export const replaceTimetableSchema = z.object({
 
 // --- Staff Master ---
 
-export const staffRoleSchema = z.enum(['SCHOOL_ADMIN', 'CLASS_TEACHER', 'SUBJECT_TEACHER']);
+export const staffRoleSchema = z.enum(STAFF_ROLES);
+export const departmentKeySchema = z.enum(DEPARTMENT_KEYS);
+export const subAdminPermissionSchema = z
+  .string()
+  .refine((value) => isValidSubAdminGrant(value), 'Invalid permission key');
 
 export const createStaffSchema = z.object({
   employeeCode: z.string().trim().min(2).max(32),
@@ -68,13 +93,37 @@ export const createStaffSchema = z.object({
   email: z.string().trim().email().toLowerCase(),
   phone: z.string().trim().min(7).max(20).nullable().optional(),
   designation: z.string().trim().min(2).max(80),
+  department: z.string().trim().max(80).nullable().optional(),
   primaryRole: staffRoleSchema,
   secondaryRoles: z.array(staffRoleSchema).default([]),
+  departmentPermissions: z.array(subAdminPermissionSchema).default([]),
   qualification: z.string().trim().max(120).nullable().optional(),
   dateOfJoining: z.string().regex(isoDateRegex).nullable().optional(),
   photoUrl: z.string().url().nullable().optional(),
+  aadhaarNumber: z
+    .string()
+    .trim()
+    .transform((v) => v.replace(/[\s-]+/g, ''))
+    .refine((v) => v.length === 0 || aadhaarRegex.test(v), 'Aadhaar must be exactly 12 digits')
+    .transform((v) => (v.length === 0 ? null : v))
+    .nullable()
+    .optional(),
+  panNumber: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine((v) => v.length === 0 || panRegex.test(v), 'PAN must be 10 characters (e.g. ABCDE1234F)')
+    .transform((v) => (v.length === 0 ? null : v))
+    .nullable()
+    .optional(),
   createLoginAccount: z.boolean().default(true),
   initialPassword: z.string().min(8).max(128).optional(),
+});
+
+export const updateStaffPermissionsSchema = z.object({
+  departmentPermissions: z.array(subAdminPermissionSchema),
+  department: z.string().trim().max(80).nullable().optional(),
+  isActive: z.boolean().optional(),
 });
 
 // --- Student Admissions & Master ---
@@ -125,7 +174,14 @@ export const listStudentsQuerySchema = z.object({
 // --- Announcements ---
 
 export const announcementCategorySchema = z.enum(['general', 'holiday', 'exam', 'event', 'urgent']);
-export const announcementAudienceSchema = z.enum(['all', 'teachers', 'students', 'parents']);
+export const announcementAudienceSchema = z.enum([
+  'all',
+  'teachers',
+  'staff',
+  'students',
+  'parents',
+  'drivers',
+]);
 
 export const createAnnouncementSchema = z.object({
   title: z.string().trim().min(3).max(160),
@@ -154,6 +210,7 @@ export const classDto = z.object({
   displayOrder: z.number().int(),
   capacity: z.number().int(),
   classTeacherStaffId: z.string().uuid().nullable(),
+  classTeacherName: z.string().nullable().optional(),
 });
 
 export const subjectDto = z.object({
@@ -164,19 +221,63 @@ export const subjectDto = z.object({
   isActive: z.boolean(),
 });
 
-export const staffDto = z.object({
+export const staffDocumentSummaryDto = z.object({
+  id: z.string().uuid(),
+  documentType: z.string(),
+  title: z.string(),
+  fileName: z.string(),
+  contentType: z.string(),
+  sizeBytes: z.number().int(),
+  verificationStatus: z.string(),
+  createdAt: z.coerce.date().transform((d) => d.toISOString()),
+});
+
+const rawStaffDtoSchema = z.object({
   id: z.string().uuid(),
   employeeCode: z.string(),
   fullName: z.string(),
   email: z.string(),
   phone: z.string().nullable(),
   designation: z.string(),
+  department: z.string().nullable().optional(),
   primaryRole: z.string(),
+  departmentPermissions: z.array(z.string()).default([]),
   qualification: z.string().nullable(),
   dateOfJoining: z.string().nullable(),
   photoUrl: z.string().nullable(),
+  aadhaarMasked: z.string().nullable().optional(),
+  panMasked: z.string().nullable().optional(),
+  documentsCount: z.number().int().min(0).optional(),
+  documents: z.array(staffDocumentSummaryDto).optional(),
   isActive: z.boolean(),
 });
+
+export const staffDto = z.preprocess((raw) => {
+  if (!raw || typeof raw !== 'object') return raw;
+  const rec = raw as Record<string, unknown>;
+  const aadhaarMasked =
+    typeof rec.aadhaarMasked === 'string'
+      ? rec.aadhaarMasked
+      : maskAadhaar(typeof rec.aadhaarNumber === 'string' ? rec.aadhaarNumber : null);
+  const panMasked =
+    typeof rec.panMasked === 'string'
+      ? rec.panMasked
+      : maskPan(typeof rec.panNumber === 'string' ? rec.panNumber : null);
+  const documents = Array.isArray(rec.documents) ? rec.documents : undefined;
+  const documentsCount =
+    typeof rec.documentsCount === 'number'
+      ? rec.documentsCount
+      : documents
+        ? documents.length
+        : undefined;
+  return {
+    ...rec,
+    aadhaarMasked,
+    panMasked,
+    ...(documentsCount !== undefined ? { documentsCount } : {}),
+    ...(documents !== undefined ? { documents } : {}),
+  };
+}, rawStaffDtoSchema);
 
 export const studentDto = z.object({
   id: z.string().uuid(),
@@ -212,6 +313,7 @@ export type CreateSubjectInput = z.infer<typeof createSubjectSchema>;
 export type AssignSubjectTeacherInput = z.infer<typeof assignSubjectTeacherSchema>;
 export type ReplaceTimetableInput = z.infer<typeof replaceTimetableSchema>;
 export type CreateStaffInput = z.infer<typeof createStaffSchema>;
+export type UpdateStaffPermissionsInput = z.infer<typeof updateStaffPermissionsSchema>;
 export type CreateStudentInput = z.infer<typeof createStudentSchema>;
 export type UpdateStudentInput = z.infer<typeof updateStudentSchema>;
 export type ListStudentsQuery = z.infer<typeof listStudentsQuerySchema>;

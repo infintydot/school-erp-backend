@@ -50,8 +50,24 @@ export const paymentWebhookPayloadSchema = z.object({
   status: z.enum(['captured', 'failed']),
 });
 
+export const dispatchFeeReminderSchema = z
+  .object({
+    ledgerIds: z.array(z.string().uuid()).max(500).optional(),
+    bulkAllOverdue: z.boolean().default(false),
+    channels: z
+      .array(z.enum(['sms', 'whatsapp', 'ivr_call', 'call']))
+      .min(1)
+      .default(['whatsapp']),
+    message: z.string().trim().max(1000).optional(),
+  })
+  .refine(
+    (d) => d.bulkAllOverdue || (d.ledgerIds && d.ledgerIds.length > 0),
+    'Select at least one student ledger or enable bulkAllOverdue',
+  );
+
 export type CreateFeeStructureInput = z.infer<typeof createFeeStructureSchema>;
 export type AssignFeeLedgerInput = z.infer<typeof assignFeeLedgerSchema>;
 export type RecordOfflinePaymentInput = z.infer<typeof recordOfflinePaymentSchema>;
 export type InitiateOnlinePaymentInput = z.infer<typeof initiateOnlinePaymentSchema>;
 export type PaymentWebhookPayload = z.infer<typeof paymentWebhookPayloadSchema>;
+export type DispatchFeeReminderInput = z.infer<typeof dispatchFeeReminderSchema>;

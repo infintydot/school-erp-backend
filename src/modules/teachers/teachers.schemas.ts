@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
+const time24Regex = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 // --- Tier 3A: Class Teacher Schemas ---
 
@@ -77,7 +78,25 @@ export const createExamSchema = z.object({
   title: z.string().trim().min(2).max(160),
   examType: examTypeSchema,
   examDate: z.string().regex(isoDateRegex, 'examDate must be YYYY-MM-DD'),
+  startTime: z.string().regex(time24Regex, 'startTime must be HH:MM').nullable().optional(),
+  endTime: z.string().regex(time24Regex, 'endTime must be HH:MM').nullable().optional(),
+  roomNumber: z.string().trim().max(40).nullable().optional(),
+  invigilatorStaffId: z.string().uuid().nullable().optional(),
+  instructions: z.string().trim().max(500).nullable().optional(),
   maxMarks: z.number().positive().max(1000).default(100),
+  chapterTopic: z.string().trim().max(200).nullable().optional(),
+});
+
+export const updateExamSchema = z.object({
+  title: z.string().trim().min(2).max(160).optional(),
+  examType: examTypeSchema.optional(),
+  examDate: z.string().regex(isoDateRegex, 'examDate must be YYYY-MM-DD').optional(),
+  startTime: z.string().regex(time24Regex, 'startTime must be HH:MM').nullable().optional(),
+  endTime: z.string().regex(time24Regex, 'endTime must be HH:MM').nullable().optional(),
+  roomNumber: z.string().trim().max(40).nullable().optional(),
+  invigilatorStaffId: z.string().uuid().nullable().optional(),
+  instructions: z.string().trim().max(500).nullable().optional(),
+  maxMarks: z.number().positive().max(1000).optional(),
   chapterTopic: z.string().trim().max(200).nullable().optional(),
 });
 
@@ -128,6 +147,7 @@ export type CreateBroadcastInput = z.infer<typeof createBroadcastSchema>;
 export type CreateBehaviorRatingInput = z.infer<typeof createBehaviorRatingSchema>;
 export type UpdatePtaAppointmentInput = z.infer<typeof updatePtaAppointmentSchema>;
 export type CreateExamInput = z.infer<typeof createExamSchema>;
+export type UpdateExamInput = z.infer<typeof updateExamSchema>;
 export type BulkMarksEntryInput = z.infer<typeof bulkMarksEntrySchema>;
 export type ListDoubtsQuery = z.infer<typeof listDoubtsQuerySchema>;
 export type ResolveDoubtInput = z.infer<typeof resolveDoubtSchema>;

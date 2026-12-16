@@ -246,6 +246,12 @@ function createMockOperationsService(): OperationsService {
     async listLeaveRequests() {
       return [];
     },
+    async listMyLeaveRequests() {
+      return [];
+    },
+    async getMyLeaveBalance() {
+      return null;
+    },
     async reviewLeaveRequest(_t, leaveId, input, reviewer) {
       return {
         id: leaveId,

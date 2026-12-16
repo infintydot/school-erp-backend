@@ -4,6 +4,7 @@ import { okResponse } from '../../lib/dto.js';
 import { UnauthorizedError } from '../../lib/errors.js';
 import {
   requireFeeAccess,
+  requireImportantDelete,
   requireRoles,
   requireTenantSession,
 } from '../../middleware/auth.js';
@@ -11,6 +12,7 @@ import type { AppEnv } from '../../types/hono.js';
 import {
   assignFeeLedgerSchema,
   createFeeStructureSchema,
+  dispatchFeeReminderSchema,
   initiateOnlinePaymentSchema,
   paymentWebhookPayloadSchema,
   recordOfflinePaymentSchema,
@@ -98,6 +100,22 @@ export function createFinanceRoutes(service: FinanceService): Hono<AppEnv> {
     return c.json(okResponse(created), 201);
   });
 
+  adminOnly.delete('/structures/:structureId', requireImportantDelete('fees:manage'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const structureId = uuidSchema.parse(c.req.param('structureId'));
+    const result = await service.deleteFeeStructure(tenant, structureId);
+    return c.json(okResponse(result), 200);
+  });
+
+  adminOnly.get('/ledgers', async (c) => {
+    const tenant = c.get('tenant')!;
+    const status = c.req.query('status');
+    const classId = c.req.query('classId');
+    const studentId = c.req.query('studentId');
+    const rows = await service.listFeeLedgers(tenant, { status, classId, studentId });
+    return c.json(okResponse(rows), 200);
+  });
+
   adminOnly.post('/ledgers/assign', async (c) => {
     const tenant = c.get('tenant')!;
     const body = assignFeeLedgerSchema.parse(await c.req.json());
@@ -105,10 +123,31 @@ export function createFinanceRoutes(service: FinanceService): Hono<AppEnv> {
     return c.json(okResponse(result), 201);
   });
 
+  adminOnly.delete('/ledgers/:ledgerId', requireImportantDelete('fees:manage'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const ledgerId = uuidSchema.parse(c.req.param('ledgerId'));
+    const result = await service.deleteFeeLedger(tenant, ledgerId);
+    return c.json(okResponse(result), 200);
+  });
+
   adminOnly.get('/defaulters', async (c) => {
     const tenant = c.get('tenant')!;
     const defaulters = await service.listDefaulters(tenant);
     return c.json(okResponse(defaulters), 200);
+  });
+
+  adminOnly.post('/reminders/dispatch', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const body = dispatchFeeReminderSchema.parse(await c.req.json());
+    const result = await service.dispatchFeeReminders(tenant, body, user.id);
+    return c.json(okResponse(result), 201);
+  });
+
+  adminOnly.get('/reminders', async (c) => {
+    const tenant = c.get('tenant')!;
+    const logs = await service.listFeeReminders(tenant);
+    return c.json(okResponse(logs), 200);
   });
 
   adminOnly.post('/payments/offline', async (c) => {

@@ -77,3 +77,9 @@ export class TooManyRequestsError extends AppError {
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
+
+export class ServiceUnavailableError extends AppError {
+  constructor(message = 'Service is not configured or temporarily unavailable') {
+    super({ message, statusCode: 503, code: 'SERVICE_UNAVAILABLE' });
+  }
+}

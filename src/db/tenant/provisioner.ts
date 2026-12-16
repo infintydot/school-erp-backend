@@ -626,6 +626,167 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
         ON onboarding_requests (class_id, status);
     `,
   },
+  {
+    version: 7,
+    name: '0007_roles_hr_exams_categories_transport',
+    sql: `
+      ALTER TABLE staff_profiles
+        ADD COLUMN IF NOT EXISTS department TEXT,
+        ADD COLUMN IF NOT EXISTS department_permissions TEXT[] NOT NULL DEFAULT '{}';
+
+      ALTER TABLE exams
+        ADD COLUMN IF NOT EXISTS start_time TEXT,
+        ADD COLUMN IF NOT EXISTS end_time TEXT,
+        ADD COLUMN IF NOT EXISTS room_number TEXT,
+        ADD COLUMN IF NOT EXISTS invigilator_staff_id UUID REFERENCES staff_profiles(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS instructions TEXT;
+
+      ALTER TABLE fee_reminder_logs
+        ADD COLUMN IF NOT EXISTS message TEXT,
+        ADD COLUMN IF NOT EXISTS recipient_phone TEXT,
+        ADD COLUMN IF NOT EXISTS sent_by_user_id TEXT;
+
+      ALTER TABLE inventory_items
+        ADD COLUMN IF NOT EXISTS purchase_date DATE;
+
+      ALTER TABLE bus_routes
+        ADD COLUMN IF NOT EXISTS driver_staff_id UUID REFERENCES staff_profiles(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS driver_auth_user_id TEXT,
+        ADD COLUMN IF NOT EXISTS trip_status TEXT NOT NULL DEFAULT 'idle';
+      CREATE INDEX IF NOT EXISTS bus_routes_driver_auth_idx ON bus_routes (driver_auth_user_id);
+
+      CREATE TABLE IF NOT EXISTS staff_attendance (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        attendance_date DATE NOT NULL,
+        check_in_time TEXT,
+        check_out_time TEXT,
+        working_hours DOUBLE PRECISION,
+        status TEXT NOT NULL DEFAULT 'present',
+        remarks TEXT,
+        marked_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_attendance_staff_date_uidx
+        ON staff_attendance (staff_id, attendance_date);
+      CREATE INDEX IF NOT EXISTS staff_attendance_date_status_idx
+        ON staff_attendance (attendance_date, status);
+
+      CREATE TABLE IF NOT EXISTS staff_salary_structures (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        basic_minor_units INTEGER NOT NULL DEFAULT 0 CHECK (basic_minor_units >= 0),
+        hra_minor_units INTEGER NOT NULL DEFAULT 0 CHECK (hra_minor_units >= 0),
+        allowances_minor_units INTEGER NOT NULL DEFAULT 0 CHECK (allowances_minor_units >= 0),
+        pf_percentage DOUBLE PRECISION NOT NULL DEFAULT 12,
+        esi_percentage DOUBLE PRECISION NOT NULL DEFAULT 0,
+        tax_minor_units INTEGER NOT NULL DEFAULT 0 CHECK (tax_minor_units >= 0),
+        bank_account_number TEXT,
+        bank_ifsc TEXT,
+        pan_number TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_salary_structures_staff_uidx
+        ON staff_salary_structures (staff_id);
+
+      CREATE TABLE IF NOT EXISTS school_holidays (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT NOT NULL,
+        holiday_date DATE NOT NULL,
+        holiday_type TEXT NOT NULL DEFAULT 'public',
+        description TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS school_holidays_date_idx ON school_holidays (holiday_date);
+
+      CREATE TABLE IF NOT EXISTS custom_categories (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        domain TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS custom_categories_domain_name_uidx
+        ON custom_categories (domain, name);
+    `,
+  },
+  {
+    version: 8,
+    name: '0008_staff_documents_and_kyc',
+    sql: `
+      ALTER TABLE staff_profiles
+        ADD COLUMN IF NOT EXISTS aadhaar_number TEXT,
+        ADD COLUMN IF NOT EXISTS pan_number TEXT;
+
+      CREATE TABLE IF NOT EXISTS staff_documents (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        document_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        bucket_name TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        document_number_masked TEXT,
+        verification_status TEXT NOT NULL DEFAULT 'uploaded',
+        remarks TEXT,
+        uploaded_by_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS staff_documents_staff_created_idx
+        ON staff_documents (staff_id, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS staff_documents_object_key_uidx
+        ON staff_documents (object_key);
+    `,
+  },
+  {
+    version: 9,
+    name: '0009_homework_review_workflow',
+    sql: `
+      ALTER TABLE homework_assignments
+        ADD COLUMN IF NOT EXISTS max_marks INTEGER CHECK (max_marks > 0);
+
+      ALTER TABLE homework_submissions
+        ADD COLUMN IF NOT EXISTS attempt_number INTEGER NOT NULL DEFAULT 1,
+        ADD COLUMN IF NOT EXISTS is_late BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS marks_obtained DOUBLE PRECISION CHECK (marks_obtained >= 0),
+        ADD COLUMN IF NOT EXISTS reviewed_by_user_id TEXT;
+      UPDATE homework_submissions SET is_late = TRUE WHERE status = 'late';
+
+      CREATE TABLE IF NOT EXISTS homework_submission_versions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        submission_id UUID NOT NULL REFERENCES homework_submissions(id) ON DELETE CASCADE,
+        attempt_number INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        is_late BOOLEAN NOT NULL,
+        submission_text TEXT,
+        attachment_url TEXT,
+        submitted_at TIMESTAMPTZ NOT NULL,
+        teacher_feedback TEXT,
+        reviewed_at TIMESTAMPTZ,
+        reviewed_by_user_id TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS homework_submission_versions_attempt_uidx
+        ON homework_submission_versions (submission_id, attempt_number);
+
+      CREATE TABLE IF NOT EXISTS homework_submission_files (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        submission_id UUID NOT NULL REFERENCES homework_submissions(id) ON DELETE CASCADE,
+        attempt_number INTEGER NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        file_name TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        bucket_name TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS homework_submission_files_attempt_idx
+        ON homework_submission_files (submission_id, attempt_number);
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {
@@ -715,6 +876,21 @@ export async function runTenantMigrations(schemaName: string): Promise<Migration
       // Ignore rollback errors
     }
     throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Permanently drops an isolated tenant PostgreSQL schema when Super Admin deletes a school.
+ * Strict regex validation via `quoteIdent` ensures `public` / `saas_core` can never be touched.
+ */
+export async function dropTenantSchema(schemaName: string): Promise<void> {
+  const quotedSchema = quoteIdent(schemaName);
+  const client = await getDirectPool().connect();
+  try {
+    await client.query(`DROP SCHEMA IF EXISTS ${quotedSchema} CASCADE`);
+    logger.info({ schemaName }, 'Dropped isolated tenant schema');
   } finally {
     client.release();
   }
