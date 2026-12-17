@@ -29,6 +29,13 @@
       "when": 1797495548808,
       "tag": "0003_ai_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797498307455,
+      "tag": "0004_ai_usage_credits",
+      "breakpoints": true
     }
   ]
 }

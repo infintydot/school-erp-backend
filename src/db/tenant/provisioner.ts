@@ -927,6 +927,54 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
         ON ai_doubt_logs (subject_id, chapter, created_at);
     `,
   },
+  {
+    version: 13,
+    name: '0013_ai_usage_controls',
+    sql: `
+      CREATE TABLE IF NOT EXISTS ai_usage_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+        feature TEXT NOT NULL CHECK (feature IN ('chat','embed','pdf')),
+        model TEXT NOT NULL,
+        student_id UUID REFERENCES students(id) ON DELETE SET NULL,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        subject_id UUID REFERENCES subjects(id) ON DELETE SET NULL,
+        actor_auth_user_id TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        credits INTEGER NOT NULL DEFAULT 0,
+        cost_inr NUMERIC(14,6) NOT NULL DEFAULT 0,
+        estimated BOOLEAN NOT NULL DEFAULT false
+      );
+      CREATE INDEX IF NOT EXISTS ai_usage_events_class_idx ON ai_usage_events (class_id, created_at);
+      CREATE INDEX IF NOT EXISTS ai_usage_events_student_idx ON ai_usage_events (student_id, subject_id, created_at);
+      CREATE TABLE IF NOT EXISTS ai_class_controls (
+        class_id UUID PRIMARY KEY REFERENCES classes(id) ON DELETE CASCADE,
+        ai_enabled BOOLEAN NOT NULL,
+        updated_by_auth_user_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS ai_student_controls (
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        ai_enabled BOOLEAN NOT NULL,
+        updated_by_auth_user_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (student_id, subject_id)
+      );
+      CREATE TABLE IF NOT EXISTS ai_control_audit (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+        actor_auth_user_id TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('class','student')),
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        student_id UUID REFERENCES students(id) ON DELETE SET NULL,
+        subject_id UUID REFERENCES subjects(id) ON DELETE SET NULL,
+        ai_enabled BOOLEAN NOT NULL,
+        reason TEXT
+      );
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {

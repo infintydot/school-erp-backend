@@ -3,7 +3,14 @@ import pg from 'pg';
 import { randomBytes } from 'node:crypto';
 import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
-import type { AiProvider, EmbedInput, GenerateTextInput } from '../../src/modules/ai-doubts/ai-provider.js';
+import type {
+  AiProvider,
+  EmbedInput,
+  EmbedResult,
+  GenerateTextInput,
+  GenerateTextResult,
+  PdfTextResult,
+} from '../../src/modules/ai-doubts/ai-provider.js';
 import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
 
 /**
@@ -37,21 +44,30 @@ const admin: TeachersActor = { userId: 'u-admin', effectiveRoles: ['SCHOOL_ADMIN
  */
 class FakeAi implements AiProvider {
   generateCalls: GenerateTextInput[] = [];
-  async generateText(input: GenerateTextInput): Promise<string> {
+  failGenerate = false;
+  async generateText(input: GenerateTextInput): Promise<GenerateTextResult> {
     this.generateCalls.push(input);
-    return `Answer to: ${input.userMessage}`;
+    if (this.failGenerate) throw new Error('provider unavailable');
+    return {
+      text: `Answer to: ${input.userMessage}`,
+      usage: { inputTokens: 1000, outputTokens: 200, estimated: false },
+    };
   }
-  async embedTexts(input: EmbedInput): Promise<number[][]> {
-    return input.texts.map((text) => {
+  async embedTexts(input: EmbedInput): Promise<EmbedResult> {
+    const vectors = input.texts.map((text) => {
       const vector = Array.from({ length: input.dimensions }, () => 0);
       const lower = text.toLowerCase();
       const axis = lower.includes('newton') ? 0 : lower.includes('photosynthesis') ? 2 : 1;
       vector[axis] = 1;
       return vector;
     });
+    return { vectors, usage: { inputTokens: 50, outputTokens: 0, estimated: true } };
   }
-  async extractPdfText(): Promise<string> {
-    return 'Newton first law: a body stays at rest or in uniform motion unless a net force acts on it.';
+  async extractPdfText(): Promise<PdfTextResult> {
+    return {
+      text: 'Newton first law: a body stays at rest or in uniform motion unless a net force acts on it.',
+      usage: { inputTokens: 3000, outputTokens: 500, estimated: false },
+    };
   }
   async listModels() {
     return [];
@@ -67,6 +83,8 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
   let knowledge: import('../../src/modules/ai-doubts/knowledge.service.js').PgKnowledgeService;
   let chat: import('../../src/modules/ai-doubts/doubt-chat.service.js').PgDoubtChatService;
   let documentId: string;
+  let usage: import('../../src/modules/ai-usage/ai-usage.service.js').AiUsageService;
+  let usageStore: import('../../src/modules/ai-usage/ai-usage.store.js').MemoryAiUsageStore;
 
   const insert = async (query: string, params: unknown[] = []) =>
     (await sql.query<{ id: string }>(`${query} RETURNING id`, params)).rows[0]!.id;
@@ -96,8 +114,43 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
         row = { ...values };
       },
     );
-    knowledge = new knowledgeModule.PgKnowledgeService(aiService);
-    chat = new chatModule.PgDoubtChatService(aiService);
+    // Usage metering runs against an in-memory store here; the Postgres store is covered by the app wiring.
+    const usageStoreModule = await import('../../src/modules/ai-usage/ai-usage.store.js');
+    const usageMeterModule = await import('../../src/modules/ai-usage/ai-usage.meter.js');
+    const usageServiceModule = await import('../../src/modules/ai-usage/ai-usage.service.js');
+    usageStore = new usageStoreModule.MemoryAiUsageStore();
+    usageStore.rates.set('gemini-2.5-flash', {
+      model: 'gemini-2.5-flash',
+      kind: 'chat',
+      creditsPerThousandInput: 1,
+      creditsPerThousandOutput: 4,
+      pricePerMillionInputInr: 25,
+      pricePerMillionOutputInr: 210,
+    });
+    usageStore.rates.set('gemini-embedding-001', {
+      model: 'gemini-embedding-001',
+      kind: 'embedding',
+      creditsPerThousandInput: 0.1,
+      creditsPerThousandOutput: 0,
+      pricePerMillionInputInr: 10,
+      pricePerMillionOutputInr: 0,
+    });
+    usageStore.plans.set(tenant.id, {
+      tenantId: tenant.id,
+      creditAllowance: 1_000_000,
+      contractStart: '2026-01-01',
+      contractEnd: '2030-12-31',
+      priceAmountInr: 50000,
+      taxPercent: 18,
+      priceIncludesTax: true,
+      creditsUsed: 0,
+      status: 'active',
+      updatedAt: new Date().toISOString(),
+    });
+    const meter = new usageMeterModule.AiUsageMeter(usageStore);
+    usage = new usageServiceModule.AiUsageService(usageStore);
+    knowledge = new knowledgeModule.PgKnowledgeService(aiService, meter);
+    chat = new chatModule.PgDoubtChatService(aiService, meter);
 
     sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
     await sql.connect();
@@ -343,5 +396,165 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
       }),
     ]);
     expect(insights.pendingEscalations).toBeGreaterThanOrEqual(1);
+  });
+
+  it('records tokens and credits for each paid call, and rolls them up per day', async () => {
+    await chat.ask(tenant, 'u-Asha', {
+      subjectId: id.subjectMaths!,
+      question: 'Explain Newton first law',
+      chapter: 'Chapter 4 Laws of Motion',
+    });
+    const fresh = await sql.query(
+      `SELECT feature, model, student_id, credits, input_tokens, output_tokens, estimated
+         FROM ai_usage_events ORDER BY created_at DESC LIMIT 2`,
+    );
+    expect(fresh.rows.map((r) => r.model).sort()).toEqual(['gemini-2.5-flash', 'gemini-embedding-001']);
+    expect(fresh.rows.every((r) => r.student_id === id.Asha)).toBe(true);
+    expect(fresh.rows.find((r) => r.model === 'gemini-2.5-flash')).toMatchObject({
+      feature: 'chat',
+      input_tokens: 1000,
+      output_tokens: 200,
+      estimated: false,
+    });
+    expect(fresh.rows.find((r) => r.model === 'gemini-embedding-001')).toMatchObject({
+      feature: 'chat',
+      input_tokens: 50,
+      estimated: true,
+    });
+    const logged = await sql.query(`SELECT coalesce(sum(credits), 0)::int AS n FROM ai_usage_events`);
+    const daily = await usageStore.dailyUsage(tenant.id, '2026-01-01', '2030-12-31');
+    expect(daily.reduce((sum, r) => sum + r.credits, 0)).toBe(logged.rows[0].n);
+  });
+
+  it('meters PDF text extraction against the teacher who uploaded it', async () => {
+    const text = await knowledge.extractPdfText(tenant, mathsTeacher, Buffer.from('%PDF-1.4 test').toString('base64'));
+    expect(text).toContain('Newton first law');
+    const rows = await sql.query(
+      `SELECT feature, actor_auth_user_id, input_tokens FROM ai_usage_events WHERE feature = 'pdf'`,
+    );
+    expect(rows.rows).toEqual([{ feature: 'pdf', actor_auth_user_id: 'u-maths', input_tokens: 3000 }]);
+  });
+
+  it('lets the school admin switch AI off for a whole class, and back on', async () => {
+    await usage.setClass(tenant, admin, id.classA!, { enabled: false, reason: 'Exam week' });
+    await expect(
+      chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: 'AI help is paused for your class by your school.',
+    });
+    await usage.setClass(tenant, admin, id.classA!, { enabled: true });
+    const answer = await chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' });
+    expect(answer.answer).toContain('Answer to:');
+  });
+
+  it('lets a subject teacher switch AI off for a student in their own subject only', async () => {
+    await usage.setStudent(tenant, mathsTeacher, {
+      studentId: id.Asha!,
+      subjectId: id.subjectMaths!,
+      enabled: false,
+      reason: 'Attempt the question first',
+    });
+    await expect(
+      chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: 'AI help is paused for you in this subject. Ask your subject teacher.',
+    });
+    await expect(
+      usage.setStudent(tenant, otherTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await expect(
+      usage.setStudent(tenant, mathsTeacher, { studentId: id.Asha!, subjectId: id.subjectScience!, enabled: false }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await usage.setStudent(tenant, mathsTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true });
+    const audit = await usage.audit(tenant, admin);
+    expect(audit.filter((row) => row.scope === 'student').length).toBeGreaterThanOrEqual(2);
+    expect(audit.filter((row) => row.scope === 'class').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('blocks the call when the school allowance is used up, without spending anything', async () => {
+    const plan = usageStore.plans.get(tenant.id)!;
+    const allowance = plan.creditAllowance;
+    const spentBefore = plan.creditsUsed;
+    plan.creditAllowance = plan.creditsUsed;
+    fake.generateCalls = [];
+    try {
+      await expect(
+        chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        message: 'This school has used its AI help allowance for the year. AI help is paused until renewal.',
+      });
+      expect(fake.generateCalls).toHaveLength(0);
+      expect(plan.creditsUsed).toBe(spentBefore);
+    } finally {
+      plan.creditAllowance = allowance;
+    }
+  });
+
+  it('gives back the reserved credits when the model call fails, so the counter still matches the log', async () => {
+    fake.failGenerate = true;
+    try {
+      await expect(
+        chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
+      ).rejects.toThrow();
+    } finally {
+      fake.failGenerate = false;
+    }
+    const plan = usageStore.plans.get(tenant.id)!;
+    const logged = await sql.query(`SELECT coalesce(sum(credits), 0)::int AS n FROM ai_usage_events`);
+    expect(plan.creditsUsed).toBe(logged.rows[0].n);
+  });
+
+  it('refuses to call a model whose pricing has not been set', async () => {
+    const rate = usageStore.rates.get('gemini-2.5-flash')!;
+    usageStore.rates.delete('gemini-2.5-flash');
+    try {
+      await expect(
+        chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+    } finally {
+      usageStore.rates.set('gemini-2.5-flash', rate);
+    }
+  });
+
+  it('shows the subject teacher each student’s questions and top topics, only for their own subject', async () => {
+    const view = await usage.teacherSubjectStudents(tenant, mathsTeacher, id.subjectMaths!);
+    expect(view.students.map((s) => s.fullName)).toEqual(expect.arrayContaining(['Asha', 'Bala', 'Chitra']));
+    const asha = view.students.find((s) => s.fullName === 'Asha')!;
+    expect(asha.questions).toBeGreaterThanOrEqual(3);
+    expect(asha.topTopics).toContain('Chapter 9 Light');
+    expect(asha).not.toHaveProperty('credits');
+    expect(asha).not.toHaveProperty('costInr');
+    const other = await usage.teacherSubjectStudents(tenant, otherTeacher, id.subjectMaths!);
+    expect(other.students).toEqual([]);
+  });
+
+  it('gives the school admin usage per class, and keeps teachers out', async () => {
+    const view = await usage.schoolUsage(tenant, admin);
+    const classA = view.classes.find((c) => c.classId === id.classA)!;
+    expect(classA).toMatchObject({ className: '10-A', aiEnabled: true });
+    expect(classA.questions).toBeGreaterThanOrEqual(3);
+    expect(classA.credits).toBeGreaterThan(0);
+    expect(classA.topTopics).toContain('Chapter 9 Light');
+    expect(view.plan).toMatchObject({ creditAllowance: 1_000_000, status: 'active', expired: false });
+    await expect(usage.schoolUsage(tenant, mathsTeacher)).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('gives the platform owner each school’s plan, cost to date and margin', async () => {
+    usageStore.schools = [{ tenantId: tenant.id, slug: tenant.slug, name: tenant.name, status: 'active' }];
+    const overview = await usage.ownerOverview();
+    const row = overview.schools[0]!;
+    expect(row.plan).toMatchObject({ priceAmountInr: 50000, taxPercent: 18, priceIncludesTax: true, netInr: 42372.88, totalInr: 50000 });
+    expect(row.costToDateInr).toBeGreaterThan(0);
+    expect(row.marginToDateInr).toBeCloseTo(row.plan!.netInr - row.costToDateInr, 1);
+  });
+
+  it('keeps the school counter equal to the sum of logged credits', async () => {
+    const plan = usageStore.plans.get(tenant.id)!;
+    const logged = await sql.query(`SELECT coalesce(sum(credits), 0)::int AS n FROM ai_usage_events`);
+    expect(plan.creditsUsed).toBe(logged.rows[0].n);
+    expect(plan.creditsUsed).toBeGreaterThan(0);
   });
 });

@@ -1,9 +1,13 @@
 import {
+  bigint,
   boolean,
+  date,
   index,
   integer,
   jsonb,
+  numeric,
   pgSchema,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -162,6 +166,61 @@ export const aiSettings = saasCore.table('ai_settings', {
   updatedByAuthUserId: text('updated_by_auth_user_id'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * AI credit rates per Gemini model. Credits are what a school's allowance is measured in, so
+ * changing a Google price changes margin, not the credits a school has used.
+ * Prices are INR per million tokens. Cost is stored on each usage event at the time it happens.
+ */
+export const aiModelRates = saasCore.table('ai_model_rates', {
+  model: text('model').primaryKey(),
+  kind: text('kind').notNull(),
+  creditsPerThousandInput: numeric('credits_per_thousand_input', { precision: 10, scale: 3 }).notNull(),
+  creditsPerThousandOutput: numeric('credits_per_thousand_output', { precision: 10, scale: 3 }).notNull(),
+  pricePerMillionInputInr: numeric('price_per_million_input_inr', { precision: 12, scale: 4 }).notNull(),
+  pricePerMillionOutputInr: numeric('price_per_million_output_inr', { precision: 12, scale: 4 }).notNull(),
+  updatedByAuthUserId: text('updated_by_auth_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * One AI allowance per school per contract year. Covers the yearly fee the school pays up front.
+ * credits_used is the running counter that every AI call checks atomically.
+ */
+export const schoolAiPlans = saasCore.table('school_ai_plans', {
+  tenantId: uuid('tenant_id')
+    .primaryKey()
+    .references(() => tenants.id, { onDelete: 'cascade' }),
+  creditAllowance: integer('credit_allowance').notNull(),
+  contractStart: date('contract_start').notNull(),
+  contractEnd: date('contract_end').notNull(),
+  priceAmountInr: numeric('price_amount_inr', { precision: 12, scale: 2 }).notNull(),
+  taxPercent: numeric('tax_percent', { precision: 5, scale: 2 }).notNull().default('0'),
+  priceIncludesTax: boolean('price_includes_tax').notNull().default(true),
+  creditsUsed: integer('credits_used').notNull().default(0),
+  status: text('status').notNull().default('active'),
+  updatedByAuthUserId: text('updated_by_auth_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Daily totals per school, feature and model. The platform owner reads this; it holds no student data. */
+export const aiUsageDaily = saasCore.table(
+  'ai_usage_daily',
+  {
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    usageDate: date('usage_date').notNull(),
+    feature: text('feature').notNull(),
+    model: text('model').notNull(),
+    requests: integer('requests').notNull().default(0),
+    inputTokens: bigint('input_tokens', { mode: 'number' }).notNull().default(0),
+    outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
+    credits: bigint('credits', { mode: 'number' }).notNull().default(0),
+    costInr: numeric('cost_inr', { precision: 14, scale: 6 }).notNull().default('0'),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.usageDate, table.feature, table.model] })],
+);
 
 export const authUsers = saasCore.table(
   'auth_users',

@@ -74,7 +74,7 @@ export function createKnowledgeRoutes(service: KnowledgeService): Hono<AppEnv> {
         title: form.get('title'),
       });
       const pdfBase64 = Buffer.from(await file.arrayBuffer()).toString('base64');
-      const bodyText = await service.extractPdfText(pdfBase64);
+      const bodyText = await service.extractPdfText(tenant, actorOf(c), pdfBase64);
       const created = await service.createDocument(tenant, actorOf(c), {
         ...fields,
         classId: fields.classId ?? null,

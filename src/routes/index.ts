@@ -1,3 +1,5 @@
+import { createAiUsageAdminRoutes, createSchoolAiRoutes, createTeacherAiRoutes } from '../modules/ai-usage/ai-usage.routes.js';
+import type { AiUsageService } from '../modules/ai-usage/ai-usage.service.js';
 import { Hono } from 'hono';
 import type { TenantRepository } from '../db/tenant/tenant-lookup.js';
 import { createTenantResolver } from '../middleware/tenant-resolver.js';
@@ -59,6 +61,7 @@ export interface ApiV1Deps {
   aiSettingsService: AiSettingsService;
   knowledgeService: KnowledgeService;
   doubtChatService: DoubtChatService;
+  aiUsageService: AiUsageService;
   paymentWebhookSecret: string;
   baseDomain: string;
 }
@@ -72,6 +75,7 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   // Tier 1: Master SaaS Control Panel (Super Admin only — no tenant resolution needed)
   api.route('/super-admin', createSuperAdminRoutes(deps.superAdminService));
   api.route('/super-admin/ai', createAiSettingsRoutes(deps.aiSettingsService));
+  api.route('/super-admin/ai/usage', createAiUsageAdminRoutes(deps.aiUsageService));
 
   const tenantResolver = createTenantResolver({
     repository: deps.tenantRepository,
@@ -106,6 +110,8 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   // Adaptive Doubt Chatbot (Phase 4). Mounted before the broader teacher/student routers.
   tenantScoped.route('/teachers/knowledge', createKnowledgeRoutes(deps.knowledgeService));
   tenantScoped.route('/student/ai-doubts', createDoubtChatRoutes(deps.doubtChatService));
+  tenantScoped.route('/school/ai', createSchoolAiRoutes(deps.aiUsageService));
+  tenantScoped.route('/teachers/ai', createTeacherAiRoutes(deps.aiUsageService));
   tenantScoped.route('/teachers', createTeachersRoutes(deps.teachersService));
   tenantScoped.route('/teachers/homework', createTeacherHomeworkRoutes(deps.homeworkService));
   tenantScoped.route('/teachers', createTeacherPortalFeederRoutes(deps.portalsService));

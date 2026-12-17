@@ -32,10 +32,37 @@ export interface GeminiModelInfo {
   supportedMethods: string[];
 }
 
+/** Token counts for one provider call. `estimated` is true when the provider did not report them. */
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  estimated: boolean;
+}
+
+export interface GenerateTextResult {
+  text: string;
+  usage: TokenUsage;
+}
+
+export interface EmbedResult {
+  vectors: number[][];
+  usage: TokenUsage;
+}
+
+export interface PdfTextResult {
+  text: string;
+  usage: TokenUsage;
+}
+
+/** Rough token count from text length (about four characters per token). Used only when no count is reported. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
 export interface AiProvider {
-  generateText(input: GenerateTextInput): Promise<string>;
-  embedTexts(input: EmbedInput): Promise<number[][]>;
-  extractPdfText(input: { model: string; pdfBase64: string }): Promise<string>;
+  generateText(input: GenerateTextInput): Promise<GenerateTextResult>;
+  embedTexts(input: EmbedInput): Promise<EmbedResult>;
+  extractPdfText(input: { model: string; pdfBase64: string }): Promise<PdfTextResult>;
   listModels(): Promise<GeminiModelInfo[]>;
 }
 
@@ -54,6 +81,25 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 interface GeminiTextPart {
   text?: string;
   inline_data?: { mime_type: string; data: string };
+}
+
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  /** Thinking tokens are billed as output, so they count toward output usage. */
+  thoughtsTokenCount?: number;
+}
+
+/** Uses the provider's reported counts when present, otherwise estimates them from the text. */
+function usageFrom(meta: GeminiUsageMetadata | undefined, estimatedInputTokens: number, outputText: string): TokenUsage {
+  if (meta && typeof meta.promptTokenCount === 'number') {
+    return {
+      inputTokens: meta.promptTokenCount,
+      outputTokens: (meta.candidatesTokenCount ?? 0) + (meta.thoughtsTokenCount ?? 0),
+      estimated: false,
+    };
+  }
+  return { inputTokens: estimatedInputTokens, outputTokens: estimateTokens(outputText), estimated: true };
 }
 
 /** Gemini REST client. Uses the API key in the `x-goog-api-key` header only. */
@@ -90,7 +136,7 @@ export class GeminiClient implements AiProvider {
     return payload;
   }
 
-  async generateText(input: GenerateTextInput): Promise<string> {
+  async generateText(input: GenerateTextInput): Promise<GenerateTextResult> {
     const contents = [
       ...input.history.map((turn) => ({
         role: turn.role === 'assistant' ? 'model' : 'user',
@@ -101,6 +147,7 @@ export class GeminiClient implements AiProvider {
     const payload = await this.call<{
       candidates?: Array<{ content?: { parts?: GeminiTextPart[] }; finishReason?: string }>;
       promptFeedback?: { blockReason?: string };
+      usageMetadata?: GeminiUsageMetadata;
     }>(`/models/${encodeURIComponent(input.model)}:generateContent`, {
       systemInstruction: { parts: [{ text: input.systemInstruction }] },
       contents,
@@ -117,10 +164,11 @@ export class GeminiClient implements AiProvider {
       .join('')
       .trim();
     if (!text) throw new AiProviderError('The AI service returned an empty answer.');
-    return text;
+    const inputText = [input.systemInstruction, ...input.history.map((t) => t.content), input.userMessage].join('\n');
+    return { text, usage: usageFrom(payload.usageMetadata, estimateTokens(inputText), text) };
   }
 
-  async embedTexts(input: EmbedInput): Promise<number[][]> {
+  async embedTexts(input: EmbedInput): Promise<EmbedResult> {
     const vectors: number[][] = [];
     for (let start = 0; start < input.texts.length; start += EMBED_BATCH_LIMIT) {
       const batch = input.texts.slice(start, start + EMBED_BATCH_LIMIT);
@@ -147,12 +195,15 @@ export class GeminiClient implements AiProvider {
         vectors.push(item.values);
       }
     }
-    return vectors;
+    // The embeddings endpoint does not report token counts, so they are estimated from the text sent.
+    const inputTokens = input.texts.reduce((sum, text) => sum + estimateTokens(text), 0);
+    return { vectors, usage: { inputTokens, outputTokens: 0, estimated: true } };
   }
 
-  async extractPdfText(input: { model: string; pdfBase64: string }): Promise<string> {
+  async extractPdfText(input: { model: string; pdfBase64: string }): Promise<PdfTextResult> {
     const payload = await this.call<{
       candidates?: Array<{ content?: { parts?: GeminiTextPart[] } }>;
+      usageMetadata?: GeminiUsageMetadata;
     }>(`/models/${encodeURIComponent(input.model)}:generateContent`, {
       contents: [
         {
@@ -172,7 +223,8 @@ export class GeminiClient implements AiProvider {
       .join('')
       .trim();
     if (!text) throw new BadRequestError('No readable text was found in this PDF.');
-    return text;
+    // The PDF bytes are not countable from text, so the input estimate is based on the upload size.
+    return { text, usage: usageFrom(payload.usageMetadata, Math.ceil(input.pdfBase64.length / 4), text) };
   }
 
   async listModels(): Promise<GeminiModelInfo[]> {

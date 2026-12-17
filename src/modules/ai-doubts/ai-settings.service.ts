@@ -207,12 +207,13 @@ export class PgAiSettingsService implements AiSettingsService {
         userMessage: 'Ping',
         maxOutputTokens: 16,
       });
-      const [vector] = await provider.embedTexts({
+      const { vectors } = await provider.embedTexts({
         model: row.embeddingModel,
         texts: ['connection test'],
         taskType: 'RETRIEVAL_DOCUMENT',
         dimensions: row.embeddingDimensions,
       });
+      const [vector] = vectors;
       if (!vector) throw new AiProviderError('The embedding model returned no vector.');
     } catch (error) {
       if (error instanceof AiProviderError) throw error;

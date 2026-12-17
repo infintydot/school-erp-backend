@@ -5,7 +5,9 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
+  primaryKey,
   smallint,
   text,
   timestamp,
@@ -1199,6 +1201,70 @@ export const aiDoubtLogs = pgTable(
   (table) => [index('ai_doubt_logs_subject_idx').on(table.subjectId, table.chapter, table.createdAt)],
 );
 
+/** Every AI call in the school, with the student, class and subject it was made for. Stays in the school's schema. */
+export const aiUsageEvents = pgTable(
+  'ai_usage_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    feature: text('feature').notNull(),
+    model: text('model').notNull(),
+    studentId: uuid('student_id').references(() => students.id, { onDelete: 'set null' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
+    actorAuthUserId: text('actor_auth_user_id'),
+    inputTokens: integer('input_tokens').notNull().default(0),
+    outputTokens: integer('output_tokens').notNull().default(0),
+    credits: integer('credits').notNull().default(0),
+    costInr: numeric('cost_inr', { precision: 14, scale: 6 }).notNull().default('0'),
+    estimated: boolean('estimated').notNull().default(false),
+  },
+  (table) => [
+    index('ai_usage_events_class_idx').on(table.classId, table.createdAt),
+    index('ai_usage_events_student_idx').on(table.studentId, table.subjectId, table.createdAt),
+  ],
+);
+
+/** Class-level AI switch. No row means AI is on for the class. */
+export const aiClassControls = pgTable('ai_class_controls', {
+  classId: uuid('class_id')
+    .primaryKey()
+    .references(() => classes.id, { onDelete: 'cascade' }),
+  aiEnabled: boolean('ai_enabled').notNull(),
+  updatedByAuthUserId: text('updated_by_auth_user_id').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Student-and-subject AI switch. No row means AI is on for that student in that subject. */
+export const aiStudentControls = pgTable(
+  'ai_student_controls',
+  {
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    aiEnabled: boolean('ai_enabled').notNull(),
+    updatedByAuthUserId: text('updated_by_auth_user_id').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.studentId, table.subjectId] })],
+);
+
+/** Every AI switch change, with who made it and why. */
+export const aiControlAudit = pgTable('ai_control_audit', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  actorAuthUserId: text('actor_auth_user_id').notNull(),
+  scope: text('scope').notNull(),
+  classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+  studentId: uuid('student_id').references(() => students.id, { onDelete: 'set null' }),
+  subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
+  aiEnabled: boolean('ai_enabled').notNull(),
+  reason: text('reason'),
+});
+
 export const tenantSchema = {
   schoolSettings,
   tenantAuditLogs,
@@ -1224,6 +1290,10 @@ export const tenantSchema = {
   aiChatSessions,
   aiChatMessages,
   aiDoubtLogs,
+  aiUsageEvents,
+  aiClassControls,
+  aiStudentControls,
+  aiControlAudit,
   doubtTickets,
   syllabusTopics,
   homeworkAssignments,

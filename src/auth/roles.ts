@@ -91,6 +91,8 @@ export const PERMISSIONS = [
   'syllabus:manage',
   'ai_knowledge:manage',
   'ai_insights:read',
+  'ai_usage:read',
+  'ai_controls:manage',
 
   // Tier 3C: Student
   'homework:read',
@@ -187,6 +189,8 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
   SCHOOL_ADMIN: [
     'ai_knowledge:manage',
     'ai_insights:read',
+    'ai_usage:read',
+    'ai_controls:manage',
     'school:dashboard:read',
     'school:master:manage',
     'school:academics:manage',
@@ -261,6 +265,8 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'syllabus:manage',
     'ai_knowledge:manage',
     'ai_insights:read',
+    'ai_usage:read',
+    'ai_controls:manage',
   ],
   STUDENT: [
     'attendance:read',
