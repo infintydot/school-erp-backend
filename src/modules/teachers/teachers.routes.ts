@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { okResponse } from '../../lib/dto.js';
 import { requireAnyPermission, requirePermission, requireTenantSession } from '../../middleware/auth.js';
@@ -6,21 +6,34 @@ import type { AppEnv } from '../../types/hono.js';
 import {
   bulkAttendanceSchema,
   bulkMarksEntrySchema,
+  classAnalyticsQuerySchema,
   createBehaviorRatingSchema,
   createBroadcastSchema,
   createExamSchema,
   createSyllabusTopicSchema,
   getAttendanceQuerySchema,
   listDoubtsQuerySchema,
+  publishMarksSchema,
   resolveDoubtSchema,
+  setExamSectionsSchema,
   updateExamSchema,
   updatePtaAppointmentSchema,
   updateSyllabusTopicSchema,
 } from './teachers.schemas.js';
 import type { TeachersService } from './teachers.service.js';
+import type { TeachersActor } from './teaching-access.js';
 
 const uuidSchema = z.string().uuid('Invalid UUID parameter');
 const optionalUuidSchema = z.string().uuid().optional();
+
+function actorOf(c: Context<AppEnv>): TeachersActor {
+  const user = c.get('authUser')!;
+  return {
+    userId: user.id,
+    effectiveRoles: user.effectiveRoles,
+    departmentPermissions: user.departmentPermissions,
+  };
+}
 
 export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
@@ -146,9 +159,8 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
 
   routes.post('/exams', requireAnyPermission('marks:enter', 'exams:manage'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const body = createExamSchema.parse(await c.req.json());
-    const created = await service.createExam(tenant, body, user.id);
+    const created = await service.createExam(tenant, body, actorOf(c));
     return c.json(okResponse(created), 201);
   });
 
@@ -157,7 +169,7 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const classId = optionalUuidSchema.parse(c.req.query('classId'));
     const subjectId = optionalUuidSchema.parse(c.req.query('subjectId'));
     const examType = c.req.query('examType');
-    const rows = await service.listExams(tenant, { classId, subjectId, examType });
+    const rows = await service.listExams(tenant, { classId, subjectId, examType }, actorOf(c));
     return c.json(okResponse(rows), 200);
   });
 
@@ -174,7 +186,7 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const tenant = c.get('tenant')!;
     const examId = uuidSchema.parse(c.req.param('examId'));
     const body = updateExamSchema.parse(await c.req.json());
-    const updated = await service.updateExam(tenant, examId, body);
+    const updated = await service.updateExam(tenant, examId, body, actorOf(c));
     return c.json(okResponse(updated), 200);
   });
 
@@ -191,26 +203,89 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
   });
 
   /**
+   * GET /api/v1/teachers/analytics/class?classId=&subjectId=
+   * Class-wide results for one subject: buckets, averages and section strengths per exam.
+   */
+  routes.get('/analytics/class', requirePermission('bucketing:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const query = classAnalyticsQuerySchema.parse(c.req.query());
+    const analytics = await service.getClassAnalytics(tenant, query, actorOf(c));
+    return c.json(okResponse(analytics), 200);
+  });
+
+  /**
+   * GET /api/v1/teachers/students/:studentId/progress
+   * One student's marks for a class this teacher teaches, drafts included.
+   */
+  routes.get('/students/:studentId/progress', requirePermission('bucketing:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const studentId = uuidSchema.parse(c.req.param('studentId'));
+    const progress = await service.getStudentProgressForStaff(tenant, studentId, actorOf(c));
+    return c.json(okResponse(progress), 200);
+  });
+
+  /**
+   * PUT /api/v1/teachers/exams/:examId/sections
+   * Question-pattern split, e.g. 1-Mark x 10, 2-Mark x 10, 5-Mark x 4.
+   */
+  routes.put('/exams/:examId/sections', requirePermission('marks:enter'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const body = setExamSectionsSchema.parse(await c.req.json());
+    const sections = await service.setExamSections(tenant, examId, body, actorOf(c));
+    return c.json(okResponse(sections), 200);
+  });
+
+  /**
+   * GET /api/v1/teachers/exams/:examId/marks
+   * Entry grid: the exam's sections, its class list and any saved marks.
+   */
+  routes.get('/exams/:examId/marks', requirePermission('marks:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const sheet = await service.getExamMarksSheet(tenant, examId, actorOf(c));
+    return c.json(okResponse(sheet), 200);
+  });
+
+  /**
+   * POST/DELETE /api/v1/teachers/exams/:examId/marks/publish
+   * Show the marks to students and parents, or take them back to draft.
+   */
+  routes.post('/exams/:examId/marks/publish', requirePermission('marks:enter'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const body = publishMarksSchema.parse(await c.req.json());
+    const result = await service.publishExamMarks(tenant, examId, body, actorOf(c));
+    return c.json(okResponse(result), 200);
+  });
+
+  routes.delete('/exams/:examId/marks/publish', requirePermission('marks:enter'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const examId = uuidSchema.parse(c.req.param('examId'));
+    const result = await service.unpublishExamMarks(tenant, examId, actorOf(c));
+    return c.json(okResponse(result), 200);
+  });
+
+  /**
    * PUT /api/v1/teachers/exams/:examId/marks/bulk
-   * Excel-style bulk marks entry with automatic Smart Student Bucketing (<40 / 40-89 / 90+).
+   * Excel-style bulk marks entry, per section when the exam has sections. A draft until published.
    */
   routes.put('/exams/:examId/marks/bulk', requirePermission('marks:enter'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const examId = uuidSchema.parse(c.req.param('examId'));
     const body = bulkMarksEntrySchema.parse(await c.req.json());
-    const result = await service.enterBulkMarks(tenant, examId, body, user.id);
+    const result = await service.enterBulkMarks(tenant, examId, body, actorOf(c));
     return c.json(okResponse(result), 200);
   });
 
   /**
    * GET /api/v1/teachers/exams/:examId/bucketing
-   * Instant Weak (<40) / Average (40-89) / High (90+) breakdown + exam stats.
+   * Weak / Average / Good / High breakdown + exam stats (score bands: bucketing.ts).
    */
   routes.get('/exams/:examId/bucketing', requirePermission('bucketing:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const examId = uuidSchema.parse(c.req.param('examId'));
-    const report = await service.getExamBucketing(tenant, examId);
+    const report = await service.getExamBucketing(tenant, examId, actorOf(c));
     return c.json(okResponse(report), 200);
   });
 
@@ -221,16 +296,15 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
   routes.get('/doubts', requirePermission('doubts:resolve'), async (c) => {
     const tenant = c.get('tenant')!;
     const query = listDoubtsQuerySchema.parse(c.req.query());
-    const tickets = await service.listDoubtQueue(tenant, query);
+    const tickets = await service.listDoubtQueue(tenant, query, actorOf(c));
     return c.json(okResponse(tickets), 200);
   });
 
   routes.patch('/doubts/:ticketId/resolve', requirePermission('doubts:resolve'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const ticketId = uuidSchema.parse(c.req.param('ticketId'));
     const body = resolveDoubtSchema.parse(await c.req.json());
-    const updated = await service.resolveDoubtTicket(tenant, ticketId, body, user.id);
+    const updated = await service.resolveDoubtTicket(tenant, ticketId, body, actorOf(c));
     return c.json(okResponse(updated), 200);
   });
 

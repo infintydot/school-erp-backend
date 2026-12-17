@@ -1,0 +1,347 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { randomBytes } from 'node:crypto';
+import type { Role } from '../../src/auth/roles.js';
+import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
+import type { AiProvider, EmbedInput, GenerateTextInput } from '../../src/modules/ai-doubts/ai-provider.js';
+import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
+
+/**
+ * Adaptive Doubt Chatbot against a real PostgreSQL database. Skipped unless TEST_DATABASE_URL is set.
+ * The Gemini calls are replaced by a deterministic fake, so the test never uses a real API key.
+ */
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
+const SCHEMA = `tenant_aitest_${Date.now()}`;
+const ENCRYPTION_KEY = randomBytes(32).toString('base64');
+
+const tenant: TenantContext = {
+  id: '33333333-3333-4333-8333-333333333333',
+  slug: 'aitest',
+  schemaName: SCHEMA,
+  name: 'AI Test School',
+  logoUrl: null,
+  status: 'active',
+  planTier: 'premium',
+  timezone: 'Asia/Kolkata',
+  locale: 'en-IN',
+  features: {},
+};
+
+const mathsTeacher: TeachersActor = { userId: 'u-maths', effectiveRoles: ['SUBJECT_TEACHER'] as Role[] };
+const otherTeacher: TeachersActor = { userId: 'u-other', effectiveRoles: ['SUBJECT_TEACHER'] as Role[] };
+const admin: TeachersActor = { userId: 'u-admin', effectiveRoles: ['SCHOOL_ADMIN'] as Role[] };
+
+/**
+ * Deterministic fake embeddings: "newton" -> axis 0, "photosynthesis" -> axis 2, anything else -> axis 1.
+ * The fake answer echoes the mode label so the test can see which sources the answer used.
+ */
+class FakeAi implements AiProvider {
+  generateCalls: GenerateTextInput[] = [];
+  async generateText(input: GenerateTextInput): Promise<string> {
+    this.generateCalls.push(input);
+    return `Answer to: ${input.userMessage}`;
+  }
+  async embedTexts(input: EmbedInput): Promise<number[][]> {
+    return input.texts.map((text) => {
+      const vector = Array.from({ length: input.dimensions }, () => 0);
+      const lower = text.toLowerCase();
+      const axis = lower.includes('newton') ? 0 : lower.includes('photosynthesis') ? 2 : 1;
+      vector[axis] = 1;
+      return vector;
+    });
+  }
+  async extractPdfText(): Promise<string> {
+    return 'Newton first law: a body stays at rest or in uniform motion unless a net force acts on it.';
+  }
+  async listModels() {
+    return [];
+  }
+}
+
+describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () => {
+  let sql: pg.Client;
+  let closePools: () => Promise<void>;
+  const fake = new FakeAi();
+  const id: Record<string, string> = {};
+  let aiService: import('../../src/modules/ai-doubts/ai-settings.service.js').PgAiSettingsService;
+  let knowledge: import('../../src/modules/ai-doubts/knowledge.service.js').PgKnowledgeService;
+  let chat: import('../../src/modules/ai-doubts/doubt-chat.service.js').PgDoubtChatService;
+  let documentId: string;
+
+  const insert = async (query: string, params: unknown[] = []) =>
+    (await sql.query<{ id: string }>(`${query} RETURNING id`, params)).rows[0]!.id;
+
+  beforeAll(async () => {
+    process.env.DATABASE_URL = TEST_DATABASE_URL;
+    process.env.DIRECT_DATABASE_URL = TEST_DATABASE_URL;
+    process.env.BETTER_AUTH_SECRET ??= 'test-secret-key-at-least-32-characters-long';
+    process.env.LOG_LEVEL = 'silent';
+
+    const provisioner = await import('../../src/db/tenant/provisioner.js');
+    const teachersModule = await import('../../src/modules/teachers/teachers.service.js');
+    const portalsModule = await import('../../src/modules/portals/portals.service.js');
+    const aiModule = await import('../../src/modules/ai-doubts/ai-settings.service.js');
+    const knowledgeModule = await import('../../src/modules/ai-doubts/knowledge.service.js');
+    const chatModule = await import('../../src/modules/ai-doubts/doubt-chat.service.js');
+    closePools = (await import('../../src/db/client.js')).closeDbPools;
+    await provisioner.provisionTenantSchema({ schemaName: SCHEMA, schoolName: tenant.name });
+
+    // In-memory platform settings row, so the real encryption path is exercised without the SaaS database.
+    let row: Record<string, unknown> | null = null;
+    aiService = new aiModule.PgAiSettingsService(
+      ENCRYPTION_KEY,
+      () => fake,
+      async () => row as never,
+      async (values) => {
+        row = { ...values };
+      },
+    );
+    knowledge = new knowledgeModule.PgKnowledgeService(aiService);
+    chat = new chatModule.PgDoubtChatService(aiService);
+
+    sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
+    await sql.connect();
+    await sql.query(`SET search_path TO ${SCHEMA}`);
+    id.year = await insert(
+      `INSERT INTO academic_years (name, start_date, end_date, is_current) VALUES ('2026', '2026-06-01', '2027-05-01', true)`,
+    );
+    await sql.query(
+      `INSERT INTO staff_profiles (auth_user_id, employee_code, full_name, email, designation, primary_role)
+       VALUES ('u-maths', 'maths', 'Maths Teacher', 'maths@school.test', 'Teacher', 'SUBJECT_TEACHER'),
+              ('u-other', 'other', 'Other Teacher', 'other@school.test', 'Teacher', 'SUBJECT_TEACHER')`,
+    );
+    id.maths = (await sql.query(`SELECT id FROM staff_profiles WHERE auth_user_id='u-maths'`)).rows[0].id;
+    id.classA = await insert(`INSERT INTO classes (academic_year_id, grade_name, section) VALUES ($1, '10', 'A')`, [id.year]);
+    id.subjectMaths = await insert(`INSERT INTO subjects (code, name) VALUES ('MAT', 'Maths')`);
+    id.subjectScience = await insert(`INSERT INTO subjects (code, name) VALUES ('SCI', 'Science')`);
+    await sql.query(
+      `INSERT INTO subject_teacher_assignments (academic_year_id, class_id, subject_id, staff_id) VALUES ($1, $2, $3, $4)`,
+      [id.year, id.classA, id.subjectMaths, id.maths],
+    );
+    id.Asha = await insert(
+      `INSERT INTO students (auth_user_id, admission_number, full_name, class_id, roll_number, parent_name, parent_phone)
+       VALUES ('u-Asha', 'ADM-1', 'Asha', $1, '1', 'Parent', '9999999999')`,
+      [id.classA],
+    );
+    for (const name of ['Bala', 'Chitra']) {
+      await sql.query(
+        `INSERT INTO students (auth_user_id, admission_number, full_name, class_id, roll_number, parent_name, parent_phone)
+         VALUES ($1, $2, $3, $4, '2', 'Parent', '9999999999')`,
+        [`u-${name}`, `ADM-${name}`, name, id.classA],
+      );
+    }
+
+    // Asha has a 30% published test (15/50), so her band is weak (under 40%).
+    const teachers = new teachersModule.PgTeachersService();
+    const exam = await teachers.createExam(
+      tenant,
+      {
+        academicYearId: id.year!,
+        classId: id.classA!,
+        subjectId: id.subjectMaths!,
+        title: 'Unit Test 1',
+        examType: 'monthly',
+        examDate: '2026-07-01',
+        maxMarks: 50,
+        sections: [
+          { label: '1-Mark', marksPerQuestion: 1, questionCount: 10 },
+          { label: '2-Mark', marksPerQuestion: 2, questionCount: 10 },
+          { label: '5-Mark', marksPerQuestion: 5, questionCount: 4 },
+        ],
+      } as never,
+      mathsTeacher,
+    );
+    const sheet = await teachers.getExamMarksSheet(tenant, exam.id, mathsTeacher);
+    await teachers.enterBulkMarks(
+      tenant,
+      exam.id,
+      {
+        entries: [
+          {
+            studentId: id.Asha!,
+            isAbsent: false,
+            sectionMarks: sheet.sections.map((s, i) => ({ sectionId: s.id, marksObtained: [4, 6, 5][i]! })),
+          },
+        ],
+        clearStudentIds: [],
+      } as never,
+      mathsTeacher,
+    );
+    await teachers.publishExamMarks(tenant, exam.id, { allowMissing: true } as never, mathsTeacher);
+  }, 90_000);
+
+  afterAll(async () => {
+    await sql?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+    await sql?.end();
+    await closePools?.();
+  });
+
+  it('stores the Gemini key encrypted and never returns it', async () => {
+    const key = 'AIzaSy-test-key-1234567890';
+    const view = await aiService.updateSettings(
+      { enabled: true, chatModel: 'gemini-2.5-flash', apiKey: key },
+      'u-platform-owner',
+    );
+    expect(view).toMatchObject({ enabled: true, apiKeyConfigured: true, apiKeyHint: '7890' });
+    expect(JSON.stringify(view)).not.toContain('AIzaSy-test-key');
+    const runtime = await aiService.getRuntime();
+    expect(runtime.chatModel).toBe('gemini-2.5-flash');
+  });
+
+  it('publishes teacher notes: chunks them and embeds each chunk', async () => {
+    const doc = await knowledge.createDocument(tenant, mathsTeacher, {
+      subjectId: id.subjectMaths!,
+      classId: id.classA!,
+      chapter: 'Chapter 4 Laws of Motion',
+      docType: 'teacher_notes',
+      title: 'Newton laws notes',
+      bodyText: 'Newton first law: a body stays at rest or in uniform motion unless a net force acts on it.',
+    });
+    documentId = doc.id;
+    const published = await knowledge.publishDocument(tenant, mathsTeacher, doc.id);
+    expect(published).toMatchObject({ status: 'published', chunkCount: 1, embeddingModel: 'gemini-embedding-001' });
+  });
+
+  it('answers from the teacher notes first, in the weak-band style, and offers a practice quiz', async () => {
+    fake.generateCalls = [];
+    const result = await chat.ask(tenant, 'u-Asha', {
+      subjectId: id.subjectMaths!,
+      question: 'Explain Newton first law',
+      chapter: 'Chapter 4 Laws of Motion',
+    });
+    expect(result).toMatchObject({
+      mode: 'teacher_notes',
+      modeLabel: 'From your teacher’s notes',
+      band: 'weak',
+      offerPracticeQuiz: true,
+      canEscalate: true,
+      answer: 'Answer to: Explain Newton first law',
+    });
+    expect(result.sources[0]).toMatchObject({ title: 'Newton laws notes', docType: 'teacher_notes' });
+    const system = fake.generateCalls[0]!.systemInstruction;
+    expect(system).toContain('3-4 short');
+    expect(system).toContain('Use ONLY the following source material');
+  });
+
+  it('blocks non-study questions without calling the model or logging a doubt', async () => {
+    fake.generateCalls = [];
+    const result = await chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Movie review sollu' });
+    expect(result.mode).toBe('blocked');
+    expect(result.answer).toContain('school subjects');
+    expect(fake.generateCalls).toHaveLength(0);
+    const logs = await sql.query(`SELECT count(*)::int AS n FROM ai_doubt_logs WHERE mode = 'blocked'`);
+    expect(logs.rows[0].n).toBe(0);
+  });
+
+  it('falls back to the syllabus reference label when no teacher notes match', async () => {
+    const result = await chat.ask(tenant, 'u-Asha', {
+      subjectId: id.subjectMaths!,
+      question: 'Explain photosynthesis',
+      chapter: 'Chapter 9 Light',
+    });
+    expect(result.mode).toBe('syllabus_fallback');
+    expect(result.modeLabel).toBe('Syllabus Reference — Teacher notes pending');
+    expect(result.sources).toEqual([]);
+  });
+
+  it('sends an unanswered doubt to the subject teacher queue once, and returns the same ticket after', async () => {
+    const history = await chat.getHistory(tenant, 'u-Asha', id.subjectMaths!);
+    const fallbackAnswer = history.find((m) => m.mode === 'syllabus_fallback' && m.role === 'assistant')!;
+    const first = await chat.escalate(tenant, 'u-Asha', fallbackAnswer.id);
+    const second = await chat.escalate(tenant, 'u-Asha', fallbackAnswer.id);
+    expect(first.status).toBe('pending');
+    expect(second.ticketId).toBe(first.ticketId);
+    const tickets = await sql.query(
+      `SELECT question, status, chapter_topic FROM doubt_tickets WHERE id = $1`,
+      [first.ticketId],
+    );
+    expect(tickets.rows[0]).toMatchObject({
+      question: 'Explain photosynthesis',
+      status: 'pending',
+      chapter_topic: 'Chapter 9 Light',
+    });
+  });
+
+  it('will not escalate a blocked message', async () => {
+    const history = await chat.getHistory(tenant, 'u-Asha', id.subjectMaths!);
+    const blocked = history.find((m) => m.mode === 'blocked' && m.role === 'assistant')!;
+    await expect(chat.escalate(tenant, 'u-Asha', blocked.id)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('keeps the chat history in order, oldest first', async () => {
+    const history = await chat.getHistory(tenant, 'u-Asha', id.subjectMaths!);
+    expect(history.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
+  });
+
+  it('refuses a subject that the student class does not take', async () => {
+    await expect(
+      chat.ask(tenant, 'u-Asha', { subjectId: id.subjectScience!, question: 'What is a cell?' }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('stops a teacher from uploading notes for a subject they do not teach', async () => {
+    await expect(
+      knowledge.createDocument(tenant, otherTeacher, {
+        subjectId: id.subjectMaths!,
+        classId: null,
+        chapter: 'Chapter 1',
+        docType: 'teacher_notes',
+        title: 'Not mine',
+        bodyText: 'Some notes that should not be accepted from this teacher.',
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('lets only the school admin upload the syllabus reference', async () => {
+    await expect(
+      knowledge.createDocument(tenant, mathsTeacher, {
+        subjectId: id.subjectMaths!,
+        classId: null,
+        chapter: 'Chapter 1',
+        docType: 'syllabus_reference',
+        title: 'Syllabus',
+        bodyText: 'Syllabus reference text that is long enough to save.',
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    const created = await knowledge.createDocument(tenant, admin, {
+      subjectId: id.subjectMaths!,
+      classId: null,
+      chapter: 'Chapter 1',
+      docType: 'syllabus_reference',
+      title: 'Syllabus',
+      bodyText: 'Syllabus reference text that is long enough to save.',
+    });
+    expect(created.status).toBe('draft');
+  });
+
+  it('archives a document and removes its chunks so it can no longer be used as a source', async () => {
+    await knowledge.archiveDocument(tenant, mathsTeacher, documentId);
+    const left = await sql.query(`SELECT count(*)::int AS n FROM knowledge_chunks WHERE document_id = $1`, [documentId]);
+    expect(left.rows[0].n).toBe(0);
+    const result = await chat.ask(tenant, 'u-Asha', {
+      subjectId: id.subjectMaths!,
+      question: 'Explain Newton first law',
+      chapter: 'Chapter 4 Laws of Motion',
+    });
+    expect(result.mode).not.toBe('teacher_notes');
+  });
+
+  it('raises a teacher alert when three students ask about a chapter that has no notes', async () => {
+    for (const student of ['u-Asha', 'u-Bala', 'u-Chitra']) {
+      await chat.ask(tenant, student, {
+        subjectId: id.subjectMaths!,
+        question: 'What is photosynthesis in simple words?',
+        chapter: 'Chapter 9 Light',
+      });
+    }
+    const insights = await knowledge.getInsights(tenant, mathsTeacher, id.subjectMaths!);
+    expect(insights.alerts).toEqual([
+      expect.objectContaining({
+        chapter: 'Chapter 9 Light',
+        students: 3,
+        message: '3 students asked doubts on Chapter 9 Light this week. Upload notes for this chapter.',
+      }),
+    ]);
+    expect(insights.pendingEscalations).toBeGreaterThanOrEqual(1);
+  });
+});

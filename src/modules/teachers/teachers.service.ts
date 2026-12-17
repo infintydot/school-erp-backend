@@ -1,21 +1,49 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   attendanceRecords,
   behaviorRatings,
+  classes,
   doubtTickets,
   examMarks,
   exams,
+  examSectionMarks,
+  examSections,
   parentBroadcasts,
   ptaAppointments,
+  staffProfiles,
   students,
   subjects,
   syllabusTopics,
+  tenantAuditLogs,
 } from '../../db/schemas/tenant.schema.js';
-import { withTenantDb } from '../../db/tenant/tenant-db.js';
+import { withTenantDb, type TenantDb } from '../../db/tenant/tenant-db.js';
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
-import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
-import { hasAnyPermission, type DepartmentKey, type Role } from '../../auth/roles.js';
-import { computePercentageAndBucket, type PerformanceBucket } from './bucketing.js';
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+} from '../../lib/errors.js';
+import { hasAnyPermission } from '../../auth/roles.js';
+import {
+  computePercentageAndBucket,
+  type MarkBucket,
+  type PerformanceBucket,
+} from './bucketing.js';
+import {
+  getExamAccess,
+  isSubjectTeacherOf,
+  teachesClass,
+  managesAllDoubts,
+  managesAllExams,
+  requireExamEdit,
+  teachesExam,
+  viewsAllExams,
+  type TeachersActor,
+} from './teaching-access.js';
+import { sectionsTotal } from './teachers.schemas.js';
+import { buildClassAnalytics, type ClassAnalytics } from './class-analytics.js';
+import { buildStudentProgress, type StudentProgressView } from '../portals/student-progress.js';
 import type {
   BulkAttendanceInput,
   BulkMarksEntryInput,
@@ -23,17 +51,62 @@ import type {
   CreateBroadcastInput,
   CreateExamInput,
   CreateSyllabusTopicInput,
+  ExamSectionInput,
   ListDoubtsQuery,
+  PublishMarksInput,
   ResolveDoubtInput,
+  SetExamSectionsInput,
   UpdateExamInput,
   UpdatePtaAppointmentInput,
   UpdateSyllabusTopicInput,
 } from './teachers.schemas.js';
 
-export interface TeachersActor {
-  userId: string;
-  effectiveRoles: readonly Role[];
-  departmentPermissions?: readonly string[];
+type ExamRow = typeof exams.$inferSelect;
+type ExamSectionRow = typeof examSections.$inferSelect;
+
+export interface ExamSectionView {
+  id: string;
+  label: string;
+  marksPerQuestion: number;
+  questionCount: number;
+  maxMarks: number;
+}
+
+export interface ExamMarksSheet {
+  exam: {
+    id: string;
+    title: string;
+    examType: string;
+    examDate: string;
+    maxMarks: number;
+    classId: string;
+    className: string;
+    subjectId: string;
+    subjectName: string;
+    /** null = draft, hidden from students and parents. */
+    marksPublishedAt: string | null;
+  };
+  canEdit: boolean;
+  sections: ExamSectionView[];
+  students: Array<{
+    studentId: string;
+    fullName: string;
+    rollNumber: string | null;
+    /** null until marks (or an absence) are saved. */
+    mark: {
+      marksObtained: number;
+      percentage: number;
+      bucket: MarkBucket;
+      isAbsent: boolean;
+      remarks: string | null;
+      sectionMarks: Array<{ sectionId: string; marksObtained: number }>;
+    } | null;
+  }>;
+}
+
+export interface PublishMarksResult {
+  examId: string;
+  marksPublishedAt: string | null;
 }
 
 export interface BulkAttendanceSummary {
@@ -50,9 +123,19 @@ export interface BulkAttendanceSummary {
 export interface BulkMarksResult {
   examId: string;
   totalEntered: number;
+  absentCount: number;
+  clearedCount: number;
   bucketCounts: Record<PerformanceBucket, number>;
   weakStudentIds: string[];
   highStudentIds: string[];
+}
+
+export interface BucketedStudent {
+  studentId: string;
+  fullName: string;
+  rollNumber: string | null;
+  marksObtained: number;
+  percentage: number;
 }
 
 export interface ExamBucketingReport {
@@ -65,34 +148,14 @@ export interface ExamBucketingReport {
     chapterTopic: string | null;
   };
   stats: {
+    /** Everyone with saved marks or an absence. The other figures leave absent students out. */
     totalStudents: number;
+    absentCount: number;
     averagePercentage: number;
     highestMarks: number;
     lowestMarks: number;
   };
-  buckets: {
-    weak: Array<{
-      studentId: string;
-      fullName: string;
-      rollNumber: string | null;
-      marksObtained: number;
-      percentage: number;
-    }>;
-    average: Array<{
-      studentId: string;
-      fullName: string;
-      rollNumber: string | null;
-      marksObtained: number;
-      percentage: number;
-    }>;
-    high: Array<{
-      studentId: string;
-      fullName: string;
-      rollNumber: string | null;
-      marksObtained: number;
-      percentage: number;
-    }>;
-  };
+  buckets: Record<PerformanceBucket, BucketedStudent[]>;
 }
 
 export interface SyllabusProgressReport {
@@ -165,16 +228,19 @@ export interface TeachersService {
   createExam(
     tenant: TenantContext,
     input: CreateExamInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<typeof exams.$inferSelect>;
+  /** With `actor`: only exams whose marks that person may see. Without: the school timetable. */
   listExams(
     tenant: TenantContext,
     filters: { classId?: string; subjectId?: string; examType?: string },
+    actor?: TeachersActor,
   ): Promise<Array<typeof exams.$inferSelect>>;
   updateExam(
     tenant: TenantContext,
     examId: string,
     input: UpdateExamInput,
+    actor: TeachersActor,
   ): Promise<typeof exams.$inferSelect>;
   deleteExam(
     tenant: TenantContext,
@@ -185,12 +251,50 @@ export interface TeachersService {
     tenant: TenantContext,
     examId: string,
     input: BulkMarksEntryInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<BulkMarksResult>;
-  getExamBucketing(tenant: TenantContext, examId: string): Promise<ExamBucketingReport>;
+  getExamMarksSheet(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<ExamMarksSheet>;
+  setExamSections(
+    tenant: TenantContext,
+    examId: string,
+    input: SetExamSectionsInput,
+    actor: TeachersActor,
+  ): Promise<ExamSectionView[]>;
+  publishExamMarks(
+    tenant: TenantContext,
+    examId: string,
+    input: PublishMarksInput,
+    actor: TeachersActor,
+  ): Promise<PublishMarksResult>;
+  unpublishExamMarks(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<PublishMarksResult>;
+  getExamBucketing(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<ExamBucketingReport>;
+  getClassAnalytics(
+    tenant: TenantContext,
+    target: { classId: string; subjectId: string },
+    actor: TeachersActor,
+  ): Promise<ClassAnalytics>;
+  /** A student in a class the actor teaches (or any class, for admins). Includes drafts. */
+  getStudentProgressForStaff(
+    tenant: TenantContext,
+    studentId: string,
+    actor: TeachersActor,
+  ): Promise<StudentProgressView>;
   listDoubtQueue(
     tenant: TenantContext,
     query: ListDoubtsQuery,
+    actor: TeachersActor,
   ): Promise<
     Array<
       (typeof doubtTickets.$inferSelect) & {
@@ -203,7 +307,7 @@ export interface TeachersService {
     tenant: TenantContext,
     ticketId: string,
     input: ResolveDoubtInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<typeof doubtTickets.$inferSelect>;
   getSyllabusProgress(
     tenant: TenantContext,
@@ -226,6 +330,16 @@ export interface TeachersService {
     topicId: string,
     actor?: TeachersActor,
   ): Promise<{ deleted: true; id: string }>;
+}
+
+function toSectionView(section: ExamSectionRow): ExamSectionView {
+  return {
+    id: section.id,
+    label: section.label,
+    marksPerQuestion: section.marksPerQuestion,
+    questionCount: section.questionCount,
+    maxMarks: section.marksPerQuestion * section.questionCount,
+  };
 }
 
 export class PgTeachersService implements TeachersService {
@@ -419,8 +533,9 @@ export class PgTeachersService implements TeachersService {
     });
   }
 
-  async createExam(tenant: TenantContext, input: CreateExamInput, actorUserId: string) {
+  async createExam(tenant: TenantContext, input: CreateExamInput, actor: TeachersActor) {
     return withTenantDb(tenant.schemaName, async (db) => {
+      await requireExamEdit(db, actor, input);
       const [created] = await db
         .insert(exams)
         .values({
@@ -437,9 +552,10 @@ export class PgTeachersService implements TeachersService {
           instructions: input.instructions ?? null,
           maxMarks: input.maxMarks,
           chapterTopic: input.chapterTopic ?? null,
-          createdByUserId: actorUserId,
+          createdByUserId: actor.userId,
         })
         .returning();
+      await this.insertSections(db, created!.id, input.sections);
       return created!;
     });
   }
@@ -447,9 +563,13 @@ export class PgTeachersService implements TeachersService {
   async listExams(
     tenant: TenantContext,
     filters: { classId?: string; subjectId?: string; examType?: string },
+    actor?: TeachersActor,
   ) {
     return withTenantDb(tenant.schemaName, (db) => {
       const conditions = [];
+      if (actor && !viewsAllExams(actor)) {
+        conditions.push(teachesExam(db, actor.userId, exams.classId, exams.subjectId));
+      }
       if (filters.classId) conditions.push(eq(exams.classId, filters.classId));
       if (filters.subjectId) conditions.push(eq(exams.subjectId, filters.subjectId));
       if (filters.examType) conditions.push(eq(exams.examType, filters.examType));
@@ -461,8 +581,24 @@ export class PgTeachersService implements TeachersService {
     });
   }
 
-  async updateExam(tenant: TenantContext, examId: string, input: UpdateExamInput) {
+  async updateExam(
+    tenant: TenantContext,
+    examId: string,
+    input: UpdateExamInput,
+    actor: TeachersActor,
+  ) {
     return withTenantDb(tenant.schemaName, async (db) => {
+      const exam = await this.requireExam(db, examId, { lock: true });
+      if (!managesAllExams(actor)) {
+        if (exam.createdByUserId !== actor.userId) {
+          throw new ForbiddenError('You can only change exams that you created');
+        }
+        await requireExamEdit(db, actor, exam);
+      }
+      if (input.maxMarks !== undefined && input.maxMarks !== exam.maxMarks) {
+        await this.changeMaxMarks(db, examId, input.maxMarks);
+      }
+
       const [updated] = await db
         .update(exams)
         .set({
@@ -565,45 +701,58 @@ export class PgTeachersService implements TeachersService {
     tenant: TenantContext,
     examId: string,
     input: BulkMarksEntryInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<BulkMarksResult> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [exam] = await db
-        .select()
-        .from(exams)
-        .where(eq(exams.id, examId))
-        .limit(1);
-
-      if (!exam) {
-        throw new NotFoundError('Exam not found');
+      // The lock keeps sections and publish state fixed while marks are written.
+      const exam = await this.requireExam(db, examId, { lock: true });
+      await requireExamEdit(db, actor, exam);
+      if (exam.marksPublishedAt && input.clearStudentIds.length > 0) {
+        throw new ConflictError('Marks are published. Unpublish them before removing a student.');
       }
+      await this.requireStudentsOfExam(
+        db,
+        exam,
+        input.entries.map((e) => e.studentId),
+      );
 
+      const sections = await this.listSections(db, examId);
       const now = new Date();
-      const bucketCounts: Record<PerformanceBucket, number> = {
-        weak: 0,
-        average: 0,
-        high: 0,
+      const result: BulkMarksResult = {
+        examId,
+        totalEntered: input.entries.length,
+        absentCount: 0,
+        clearedCount: 0,
+        bucketCounts: { weak: 0, average: 0, good: 0, high: 0 },
+        weakStudentIds: [],
+        highStudentIds: [],
       };
-      const weakStudentIds: string[] = [];
-      const highStudentIds: string[] = [];
 
-      for (const entry of input.entries) {
-        const effectiveMarks = entry.isAbsent ? 0 : entry.marksObtained;
-        const { percentage, bucket } = computePercentageAndBucket(effectiveMarks, exam.maxMarks);
+      const rows = input.entries.map((entry) => {
+        const base = {
+          examId,
+          studentId: entry.studentId,
+          isAbsent: entry.isAbsent,
+          remarks: entry.remarks ?? null,
+          enteredByUserId: actor.userId,
+          updatedAt: now,
+        };
+        if (entry.isAbsent) {
+          result.absentCount += 1;
+          return { ...base, marksObtained: 0, percentage: 0, bucket: 'absent' as MarkBucket };
+        }
+        const marksObtained = this.resolveTotal(sections, entry);
+        const { percentage, bucket } = computePercentageAndBucket(marksObtained, exam.maxMarks);
+        result.bucketCounts[bucket] += 1;
+        if (bucket === 'weak') result.weakStudentIds.push(entry.studentId);
+        if (bucket === 'high') result.highStudentIds.push(entry.studentId);
+        return { ...base, marksObtained, percentage, bucket: bucket as MarkBucket };
+      });
 
-        await db
+      if (rows.length > 0) {
+        const saved = await db
           .insert(examMarks)
-          .values({
-            examId,
-            studentId: entry.studentId,
-            marksObtained: effectiveMarks,
-            percentage,
-            bucket,
-            isAbsent: entry.isAbsent,
-            remarks: entry.remarks ?? null,
-            enteredByUserId: actorUserId,
-            updatedAt: now,
-          })
+          .values(rows)
           .onConflictDoUpdate({
             target: [examMarks.examId, examMarks.studentId],
             set: {
@@ -615,28 +764,290 @@ export class PgTeachersService implements TeachersService {
               enteredByUserId: sql`excluded.entered_by_user_id`,
               updatedAt: now,
             },
-          });
+          })
+          .returning({ id: examMarks.id, studentId: examMarks.studentId });
+        const markIds = new Map(saved.map((row) => [row.studentId, row.id]));
 
-        bucketCounts[bucket] += 1;
-        if (bucket === 'weak') weakStudentIds.push(entry.studentId);
-        if (bucket === 'high') highStudentIds.push(entry.studentId);
+        await db
+          .delete(examSectionMarks)
+          .where(inArray(examSectionMarks.examMarkId, [...markIds.values()]));
+        const sectionRows = input.entries.flatMap((entry) =>
+          entry.isAbsent
+            ? []
+            : (entry.sectionMarks ?? []).map((mark) => ({
+                examMarkId: markIds.get(entry.studentId)!,
+                sectionId: mark.sectionId,
+                marksObtained: mark.marksObtained,
+              })),
+        );
+        if (sectionRows.length > 0) await db.insert(examSectionMarks).values(sectionRows);
       }
 
+      if (input.clearStudentIds.length > 0) {
+        const cleared = await db
+          .delete(examMarks)
+          .where(
+            and(eq(examMarks.examId, examId), inArray(examMarks.studentId, input.clearStudentIds)),
+          )
+          .returning({ id: examMarks.id });
+        result.clearedCount = cleared.length;
+      }
+
+      await this.auditExam(db, actor, 'exam_marks.saved', examId, {
+        studentIds: input.entries.map((e) => e.studentId),
+        clearedStudentIds: input.clearStudentIds,
+        published: exam.marksPublishedAt !== null,
+      });
+      return result;
+    });
+  }
+
+  async getExamMarksSheet(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<ExamMarksSheet> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const exam = await this.requireExam(db, examId);
+      const access = await getExamAccess(db, actor, exam);
+      if (!access.canView) {
+        throw new ForbiddenError('You can only open marks for a class and subject you teach');
+      }
+
+      const [names] = await db
+        .select({
+          gradeName: classes.gradeName,
+          section: classes.section,
+          subjectName: subjects.name,
+        })
+        .from(classes)
+        .innerJoin(subjects, eq(subjects.id, exam.subjectId))
+        .where(eq(classes.id, exam.classId));
+      const sections = await this.listSections(db, examId);
+      const sectionMarks = await db
+        .select({
+          examMarkId: examSectionMarks.examMarkId,
+          sectionId: examSectionMarks.sectionId,
+          marksObtained: examSectionMarks.marksObtained,
+        })
+        .from(examSectionMarks)
+        .innerJoin(examSections, eq(examSectionMarks.sectionId, examSections.id))
+        .where(eq(examSections.examId, examId))
+        .orderBy(asc(examSections.position));
+
+      // Current class members, plus anyone who has since left but already has marks.
+      const rows = await db
+        .select({
+          studentId: students.id,
+          fullName: students.fullName,
+          rollNumber: students.rollNumber,
+          mark: examMarks,
+        })
+        .from(students)
+        .leftJoin(
+          examMarks,
+          and(eq(examMarks.studentId, students.id), eq(examMarks.examId, examId)),
+        )
+        .where(
+          or(
+            and(eq(students.classId, exam.classId), eq(students.status, 'active')),
+            eq(examMarks.examId, examId),
+          ),
+        );
+
+      // Roll numbers are text, so "2" is put before "10" here rather than in SQL. Blanks go last.
+      rows.sort((a, b) => {
+        if (!a.rollNumber !== !b.rollNumber) return a.rollNumber ? -1 : 1;
+        return (
+          (a.rollNumber ?? '').localeCompare(b.rollNumber ?? '', 'en', { numeric: true }) ||
+          a.fullName.localeCompare(b.fullName)
+        );
+      });
+
       return {
-        examId,
-        totalEntered: input.entries.length,
-        bucketCounts,
-        weakStudentIds,
-        highStudentIds,
+        exam: {
+          id: exam.id,
+          title: exam.title,
+          examType: exam.examType,
+          examDate: exam.examDate,
+          maxMarks: exam.maxMarks,
+          classId: exam.classId,
+          className: names ? `${names.gradeName}-${names.section}` : '',
+          subjectId: exam.subjectId,
+          subjectName: names?.subjectName ?? '',
+          marksPublishedAt: exam.marksPublishedAt?.toISOString() ?? null,
+        },
+        canEdit: access.canEdit,
+        sections: sections.map(toSectionView),
+        students: rows.map(({ mark, ...student }) => ({
+          ...student,
+          mark: mark && {
+            marksObtained: mark.marksObtained,
+            percentage: mark.percentage,
+            bucket: mark.bucket as MarkBucket,
+            isAbsent: mark.isAbsent,
+            remarks: mark.remarks,
+            sectionMarks: sectionMarks
+              .filter((s) => s.examMarkId === mark.id)
+              .map(({ sectionId, marksObtained }) => ({ sectionId, marksObtained })),
+          },
+        })),
       };
     });
   }
 
-  async getExamBucketing(tenant: TenantContext, examId: string): Promise<ExamBucketingReport> {
+  async setExamSections(
+    tenant: TenantContext,
+    examId: string,
+    input: SetExamSectionsInput,
+    actor: TeachersActor,
+  ): Promise<ExamSectionView[]> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [exam] = await db.select().from(exams).where(eq(exams.id, examId)).limit(1);
-      if (!exam) {
-        throw new NotFoundError('Exam not found');
+      const exam = await this.requireExam(db, examId, { lock: true });
+      await requireExamEdit(db, actor, exam);
+      if (exam.marksPublishedAt) {
+        throw new ConflictError('Marks are published. Unpublish them before changing the sections.');
+      }
+      const total = sectionsTotal(input.sections);
+      if (input.sections.length > 0 && total !== exam.maxMarks) {
+        throw new BadRequestError(
+          `Sections add up to ${total} marks, but the exam is out of ${exam.maxMarks}`,
+        );
+      }
+
+      const entered = await this.countMarks(db, examId);
+      if (entered > 0) {
+        if (!input.clearMarks) {
+          throw new ConflictError(
+            `Marks are already entered for ${entered} student(s). Changing the sections removes them.`,
+          );
+        }
+        await db.delete(examMarks).where(eq(examMarks.examId, examId));
+      }
+      await db.delete(examSections).where(eq(examSections.examId, examId));
+      const created = await this.insertSections(db, examId, input.sections);
+      await this.auditExam(db, actor, 'exam_sections.changed', examId, {
+        sections: input.sections,
+        clearedMarks: entered,
+      });
+      return created.map(toSectionView);
+    });
+  }
+
+  async publishExamMarks(
+    tenant: TenantContext,
+    examId: string,
+    input: PublishMarksInput,
+    actor: TeachersActor,
+  ): Promise<PublishMarksResult> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const exam = await this.requireExam(db, examId, { lock: true });
+      await requireExamEdit(db, actor, exam);
+      if (exam.marksPublishedAt) {
+        return { examId, marksPublishedAt: exam.marksPublishedAt.toISOString() };
+      }
+      if ((await this.countMarks(db, examId)) === 0) {
+        throw new BadRequestError('Enter marks before publishing');
+      }
+      const [missing] = await db
+        .select({ total: count() })
+        .from(students)
+        .leftJoin(
+          examMarks,
+          and(eq(examMarks.studentId, students.id), eq(examMarks.examId, examId)),
+        )
+        .where(
+          and(
+            eq(students.classId, exam.classId),
+            eq(students.status, 'active'),
+            isNull(examMarks.id),
+          ),
+        );
+      const missingCount = Number(missing?.total ?? 0);
+      if (missingCount > 0 && !input.allowMissing) {
+        throw new ConflictError(`${missingCount} student(s) have no marks yet`);
+      }
+
+      const now = new Date();
+      await db
+        .update(exams)
+        .set({ marksPublishedAt: now, marksPublishedByUserId: actor.userId })
+        .where(eq(exams.id, examId));
+      await this.auditExam(db, actor, 'exam_marks.published', examId, { missingCount });
+      return { examId, marksPublishedAt: now.toISOString() };
+    });
+  }
+
+  async unpublishExamMarks(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<PublishMarksResult> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const exam = await this.requireExam(db, examId, { lock: true });
+      await requireExamEdit(db, actor, exam);
+      if (exam.marksPublishedAt) {
+        await db
+          .update(exams)
+          .set({ marksPublishedAt: null, marksPublishedByUserId: null })
+          .where(eq(exams.id, examId));
+        await this.auditExam(db, actor, 'exam_marks.unpublished', examId, {});
+      }
+      return { examId, marksPublishedAt: null };
+    });
+  }
+
+  async getClassAnalytics(
+    tenant: TenantContext,
+    target: { classId: string; subjectId: string },
+    actor: TeachersActor,
+  ): Promise<ClassAnalytics> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      if (!(await getExamAccess(db, actor, target)).canView) {
+        throw new ForbiddenError('You can only view analytics for a class and subject you teach');
+      }
+      return buildClassAnalytics(db, target);
+    });
+  }
+
+  async getStudentProgressForStaff(
+    tenant: TenantContext,
+    studentId: string,
+    actor: TeachersActor,
+  ): Promise<StudentProgressView> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [student] = await db
+        .select({ id: students.id, classId: students.classId })
+        .from(students)
+        .where(eq(students.id, studentId))
+        .limit(1);
+      if (!student) throw new NotFoundError('Student not found');
+
+      if (!viewsAllExams(actor)) {
+        let teaches = false;
+        if (student.classId) {
+          const result = await db.execute<{ ok: boolean }>(
+            sql`SELECT ${teachesClass(db, actor.userId, student.classId)} AS ok`,
+          );
+          teaches = result.rows[0]?.ok === true;
+        }
+        if (!teaches) {
+          throw new ForbiddenError('You can only view students in a class you teach');
+        }
+      }
+      return buildStudentProgress(db, student.id, { publishedOnly: false });
+    });
+  }
+
+  async getExamBucketing(
+    tenant: TenantContext,
+    examId: string,
+    actor: TeachersActor,
+  ): Promise<ExamBucketingReport> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const exam = await this.requireExam(db, examId);
+      if (!(await getExamAccess(db, actor, exam)).canView) {
+        throw new ForbiddenError('You can only open marks for a class and subject you teach');
       }
 
       const rows = await db
@@ -653,27 +1064,12 @@ export class PgTeachersService implements TeachersService {
         .where(eq(examMarks.examId, examId))
         .orderBy(desc(examMarks.percentage));
 
-      const buckets: ExamBucketingReport['buckets'] = { weak: [], average: [], high: [] };
-      let totalPct = 0;
-      let highest = 0;
-      let lowest = rows.length > 0 ? Number.POSITIVE_INFINITY : 0;
-
-      for (const row of rows) {
-        const item = {
-          studentId: row.studentId,
-          fullName: row.fullName,
-          rollNumber: row.rollNumber,
-          marksObtained: row.marksObtained,
-          percentage: row.percentage,
-        };
-        if (row.bucket === 'weak') buckets.weak.push(item);
-        else if (row.bucket === 'high') buckets.high.push(item);
-        else buckets.average.push(item);
-
-        totalPct += row.percentage;
-        if (row.marksObtained > highest) highest = row.marksObtained;
-        if (row.marksObtained < lowest) lowest = row.marksObtained;
+      const buckets: ExamBucketingReport['buckets'] = { weak: [], average: [], good: [], high: [] };
+      const appeared = rows.filter((row) => row.bucket !== 'absent');
+      for (const { bucket, ...student } of appeared) {
+        buckets[bucket as PerformanceBucket].push(student);
       }
+      const totalPct = appeared.reduce((sum, row) => sum + row.percentage, 0);
 
       return {
         exam: {
@@ -686,18 +1082,173 @@ export class PgTeachersService implements TeachersService {
         },
         stats: {
           totalStudents: rows.length,
-          averagePercentage: rows.length > 0 ? Math.round((totalPct / rows.length) * 100) / 100 : 0,
-          highestMarks: highest,
-          lowestMarks: lowest,
+          absentCount: rows.length - appeared.length,
+          averagePercentage:
+            appeared.length > 0 ? Math.round((totalPct / appeared.length) * 100) / 100 : 0,
+          // Sorted by percentage, highest first.
+          highestMarks: appeared[0]?.marksObtained ?? 0,
+          lowestMarks: appeared.at(-1)?.marksObtained ?? 0,
         },
         buckets,
       };
     });
   }
 
-  async listDoubtQueue(tenant: TenantContext, query: ListDoubtsQuery) {
+  // --- Exam helpers ---
+
+  private async requireExam(
+    db: TenantDb,
+    examId: string,
+    options: { lock?: boolean } = {},
+  ): Promise<ExamRow> {
+    const query = db.select().from(exams).where(eq(exams.id, examId)).limit(1);
+    const [exam] = options.lock ? await query.for('update') : await query;
+    if (!exam) throw new NotFoundError('Exam not found');
+    return exam;
+  }
+
+  private async listSections(db: TenantDb, examId: string): Promise<ExamSectionRow[]> {
+    return db
+      .select()
+      .from(examSections)
+      .where(eq(examSections.examId, examId))
+      .orderBy(asc(examSections.position));
+  }
+
+  private async insertSections(
+    db: TenantDb,
+    examId: string,
+    sections: readonly ExamSectionInput[],
+  ): Promise<ExamSectionRow[]> {
+    if (sections.length === 0) return [];
+    return db
+      .insert(examSections)
+      .values(sections.map((section, position) => ({ ...section, examId, position })))
+      .returning();
+  }
+
+  private async countMarks(db: TenantDb, examId: string): Promise<number> {
+    const [row] = await db
+      .select({ total: count() })
+      .from(examMarks)
+      .where(eq(examMarks.examId, examId));
+    return Number(row?.total ?? 0);
+  }
+
+  /** Everyone marked must be in the exam's class, or already have marks from when they were. */
+  private async requireStudentsOfExam(
+    db: TenantDb,
+    exam: ExamRow,
+    studentIds: string[],
+  ): Promise<void> {
+    if (studentIds.length === 0) return;
+    const [found] = await db
+      .select({ total: count() })
+      .from(students)
+      .leftJoin(
+        examMarks,
+        and(eq(examMarks.studentId, students.id), eq(examMarks.examId, exam.id)),
+      )
+      .where(
+        and(
+          inArray(students.id, studentIds),
+          or(eq(students.classId, exam.classId), eq(examMarks.examId, exam.id)),
+        ),
+      );
+    if (Number(found?.total ?? 0) !== studentIds.length) {
+      throw new BadRequestError("Some students are not in this exam's class");
+    }
+  }
+
+  /** The student's total: added up from sections when the exam has them, otherwise as entered. */
+  private resolveTotal(
+    sections: readonly ExamSectionRow[],
+    entry: BulkMarksEntryInput['entries'][number],
+  ): number {
+    const given = entry.sectionMarks ?? [];
+    if (sections.length === 0) {
+      if (given.length > 0) throw new BadRequestError('This exam has no sections');
+      if (entry.marksObtained === undefined) {
+        throw new BadRequestError('Enter marks for every student, or mark them absent');
+      }
+      return entry.marksObtained;
+    }
+
+    const bySection = new Map(given.map((mark) => [mark.sectionId, mark.marksObtained]));
+    if (given.length !== sections.length || !sections.every((s) => bySection.has(s.id))) {
+      throw new BadRequestError('Enter marks for every section of this exam');
+    }
+    let total = 0;
+    for (const section of sections) {
+      const marks = bySection.get(section.id)!;
+      const max = section.marksPerQuestion * section.questionCount;
+      if (marks > max) {
+        throw new BadRequestError(`${section.label} marks cannot be more than ${max}`);
+      }
+      total += marks;
+    }
+    return total;
+  }
+
+  /** Keeps saved percentages and groups right when the exam's total changes. */
+  private async changeMaxMarks(db: TenantDb, examId: string, maxMarks: number): Promise<void> {
+    const sections = await this.listSections(db, examId);
+    if (sections.length > 0) {
+      throw new BadRequestError(
+        `The sections add up to ${sectionsTotal(sections)} marks. Remove them before changing the total.`,
+      );
+    }
+    const saved = await db
+      .select({ id: examMarks.id, marksObtained: examMarks.marksObtained })
+      .from(examMarks)
+      .where(and(eq(examMarks.examId, examId), eq(examMarks.isAbsent, false)));
+    const highest = Math.max(0, ...saved.map((row) => row.marksObtained));
+    if (highest > maxMarks) {
+      throw new BadRequestError(`A student already has ${highest} marks in this exam`);
+    }
+    for (const row of saved) {
+      await db
+        .update(examMarks)
+        .set(computePercentageAndBucket(row.marksObtained, maxMarks))
+        .where(eq(examMarks.id, row.id));
+    }
+  }
+
+  private async auditExam(
+    db: TenantDb,
+    actor: TeachersActor,
+    action: string,
+    examId: string,
+    metadata: Record<string, unknown>,
+  ): Promise<void> {
+    await db.insert(tenantAuditLogs).values({
+      actorId: actor.userId,
+      actorRole: actor.effectiveRoles[0] ?? 'STAFF',
+      action,
+      entityType: 'exam',
+      entityId: examId,
+      metadata,
+    });
+  }
+
+  /** Routed to this teacher, or about a class and subject they teach now. */
+  private isOwnDoubt(db: TenantDb, actor: TeachersActor) {
+    return or(
+      inArray(
+        doubtTickets.assignedStaffId,
+        db
+          .select({ id: staffProfiles.id })
+          .from(staffProfiles)
+          .where(and(eq(staffProfiles.authUserId, actor.userId), eq(staffProfiles.isActive, true))),
+      ),
+      isSubjectTeacherOf(db, actor.userId, doubtTickets.classId, doubtTickets.subjectId),
+    );
+  }
+
+  async listDoubtQueue(tenant: TenantContext, query: ListDoubtsQuery, actor: TeachersActor) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const conditions = [];
+      if (!managesAllDoubts(actor)) conditions.push(this.isOwnDoubt(db, actor));
       if (query.subjectId) conditions.push(eq(doubtTickets.subjectId, query.subjectId));
       if (query.classId) conditions.push(eq(doubtTickets.classId, query.classId));
       if (query.status) conditions.push(eq(doubtTickets.status, query.status));
@@ -725,7 +1276,7 @@ export class PgTeachersService implements TeachersService {
     tenant: TenantContext,
     ticketId: string,
     input: ResolveDoubtInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const now = new Date();
@@ -734,11 +1285,16 @@ export class PgTeachersService implements TeachersService {
         .set({
           status: 'resolved',
           answer: input.answer,
-          resolvedByUserId: actorUserId,
+          resolvedByUserId: actor.userId,
           resolvedAt: now,
           updatedAt: now,
         })
-        .where(eq(doubtTickets.id, ticketId))
+        .where(
+          and(
+            eq(doubtTickets.id, ticketId),
+            managesAllDoubts(actor) ? undefined : this.isOwnDoubt(db, actor),
+          ),
+        )
         .returning();
 
       if (!updated) {

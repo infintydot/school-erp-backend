@@ -146,6 +146,23 @@ export const globalAuditLogs = saasCore.table(
   ],
 );
 
+/**
+ * Platform AI settings (single row, id = 'default'). Managed by the platform owner.
+ * The API key is stored encrypted (AES-256-GCM) and is never returned to the browser.
+ */
+export const aiSettings = saasCore.table('ai_settings', {
+  id: text('id').primaryKey(),
+  enabled: boolean('enabled').notNull().default(false),
+  provider: text('provider').notNull().default('gemini'),
+  chatModel: text('chat_model').notNull().default('gemini-2.5-flash'),
+  embeddingModel: text('embedding_model').notNull().default('gemini-embedding-001'),
+  embeddingDimensions: integer('embedding_dimensions').notNull().default(768),
+  apiKeyEncrypted: text('api_key_encrypted'),
+  apiKeyHint: text('api_key_hint'),
+  updatedByAuthUserId: text('updated_by_auth_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const authUsers = saasCore.table(
   'auth_users',
   {

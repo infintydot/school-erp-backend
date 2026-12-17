@@ -14,7 +14,7 @@ import { buildOpenApiSpec } from './docs/openapi.spec.js';
 import { attachSessionMiddleware } from './middleware/auth.js';
 import { NeonObjectStorageService, type ObjectStorageService } from './lib/storage.js';
 import { globalErrorHandler, notFoundHandler } from './middleware/error-handler.js';
-import { createRateLimiter, type RateLimitStore } from './middleware/rate-limit.js';
+import { clientIpKey, createRateLimiter, type RateLimitStore } from './middleware/rate-limit.js';
 import { requestContextMiddleware } from './middleware/request-id.js';
 import { securityHeadersMiddleware } from './middleware/security-headers.js';
 import {
@@ -55,6 +55,9 @@ import {
 } from './modules/teachers/teachers.service.js';
 import { createHealthRoutes } from './routes/health.routes.js';
 import { createApiV1Routes } from './routes/index.js';
+import { PgAiSettingsService, type AiSettingsService } from './modules/ai-doubts/ai-settings.service.js';
+import { PgDoubtChatService, type DoubtChatService } from './modules/ai-doubts/doubt-chat.service.js';
+import { PgKnowledgeService, type KnowledgeService } from './modules/ai-doubts/knowledge.service.js';
 import type { AppEnv } from './types/hono.js';
 
 export interface CreateAppDeps {
@@ -70,6 +73,9 @@ export interface CreateAppDeps {
   onboardingService?: OnboardingService;
   objectStorageService?: ObjectStorageService;
   staffDocumentsService?: StaffDocumentsService;
+  aiSettingsService?: AiSettingsService;
+  knowledgeService?: KnowledgeService;
+  doubtChatService?: DoubtChatService;
   checkDbHealth?: () => Promise<{ ok: boolean; latencyMs: number }>;
   rateLimitStore?: RateLimitStore;
   auth?: BetterAuthInstance;
@@ -97,6 +103,9 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
   const homeworkService = deps.homeworkService ?? new PgHomeworkService(objectStorageService);
   const financeService = deps.financeService ?? new PgFinanceService();
   const operationsService = deps.operationsService ?? new PgOperationsService();
+  const aiSettingsService = deps.aiSettingsService ?? new PgAiSettingsService(env.AI_SETTINGS_ENCRYPTION_KEY);
+  const knowledgeService = deps.knowledgeService ?? new PgKnowledgeService(aiSettingsService);
+  const doubtChatService = deps.doubtChatService ?? new PgDoubtChatService(aiSettingsService);
   const onboardingService =
     deps.onboardingService ?? new PgOnboardingService(schoolMasterService);
   const checkDbHealth = deps.checkDbHealth ?? defaultCheckDbHealth;
@@ -167,7 +176,8 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
     app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw));
   }
 
-  // 6. Global API Rate Limiting & Session Hydration for /api/v1/*
+  // 6. Session Hydration & Global API Rate Limiting for /api/v1/*
+  app.use('/api/v1/*', attachSessionMiddleware(sessionResolver));
   app.use(
     '/api/v1/*',
     createRateLimiter({
@@ -175,9 +185,13 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       maxRequests: env.RATE_LIMIT_MAX_REQUESTS,
       keyPrefix: 'api',
       store: deps.rateLimitStore,
+      // A whole school shares one Wi-Fi address, so signed-in people each get their own limit.
+      keyGenerator: (c) => {
+        const user = c.get('authUser');
+        return user ? `user:${user.id}` : `ip:${clientIpKey(c)}`;
+      },
     }),
   );
-  app.use('/api/v1/*', attachSessionMiddleware(sessionResolver));
 
   // 7. Versioned API routes
   app.route(
@@ -193,6 +207,9 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       operationsService,
       onboardingService,
       staffDocumentsService,
+      aiSettingsService,
+      knowledgeService,
+      doubtChatService,
       paymentWebhookSecret: env.PAYMENT_WEBHOOK_SECRET,
       baseDomain: env.APP_BASE_DOMAIN,
     }),

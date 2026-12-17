@@ -787,6 +787,146 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
         ON homework_submission_files (submission_id, attempt_number);
     `,
   },
+  {
+    version: 10,
+    name: '0010_exam_sections_and_marks_publishing',
+    sql: `
+      ALTER TABLE exams
+        ADD COLUMN IF NOT EXISTS marks_published_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS marks_published_by_user_id TEXT;
+
+      -- Marks saved before drafts existed are already visible to families, so keep them visible.
+      UPDATE exams SET marks_published_at = saved.last_saved_at
+        FROM (SELECT exam_id, MAX(updated_at) AS last_saved_at FROM exam_marks GROUP BY exam_id) saved
+        WHERE saved.exam_id = exams.id AND exams.marks_published_at IS NULL;
+
+      UPDATE exam_marks SET bucket = CASE
+        WHEN is_absent THEN 'absent'
+        WHEN percentage < 40 THEN 'weak'
+        WHEN percentage < 66 THEN 'average'
+        WHEN percentage < 86 THEN 'good'
+        ELSE 'high'
+      END;
+
+      CREATE TABLE IF NOT EXISTS exam_sections (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        exam_id UUID NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        marks_per_question DOUBLE PRECISION NOT NULL CHECK (marks_per_question > 0),
+        question_count INTEGER NOT NULL CHECK (question_count > 0)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS exam_sections_exam_position_uidx
+        ON exam_sections (exam_id, position);
+
+      CREATE TABLE IF NOT EXISTS exam_section_marks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        exam_mark_id UUID NOT NULL REFERENCES exam_marks(id) ON DELETE CASCADE,
+        section_id UUID NOT NULL REFERENCES exam_sections(id) ON DELETE CASCADE,
+        marks_obtained DOUBLE PRECISION NOT NULL CHECK (marks_obtained >= 0)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS exam_section_marks_mark_section_uidx
+        ON exam_section_marks (exam_mark_id, section_id);
+      CREATE INDEX IF NOT EXISTS exam_section_marks_section_idx
+        ON exam_section_marks (section_id);
+    `,
+  },
+  {
+    version: 11,
+    name: '0011_student_subject_goals',
+    sql: `
+      CREATE TABLE IF NOT EXISTS student_subject_goals (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        academic_year_id UUID NOT NULL REFERENCES academic_years(id) ON DELETE CASCADE,
+        target_percentage INTEGER NOT NULL CHECK (target_percentage BETWEEN 0 AND 100),
+        set_by_auth_user_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS student_subject_goals_uidx
+        ON student_subject_goals (student_id, subject_id, academic_year_id);
+    `,
+  },
+  {
+    version: 12,
+    name: '0012_adaptive_doubt_chatbot',
+    sql: `
+      CREATE TABLE IF NOT EXISTS knowledge_documents (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        class_id UUID REFERENCES classes(id) ON DELETE CASCADE,
+        chapter TEXT NOT NULL,
+        doc_type TEXT NOT NULL CHECK (doc_type IN ('teacher_notes','qa_bank','marking_scheme','syllabus_reference')),
+        title TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        source_file_name TEXT,
+        status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','archived')),
+        chunk_count INTEGER NOT NULL DEFAULT 0,
+        embedding_model TEXT,
+        uploaded_by_auth_user_id TEXT NOT NULL,
+        published_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS knowledge_documents_subject_idx
+        ON knowledge_documents (subject_id, chapter, status);
+
+      CREATE TABLE IF NOT EXISTS knowledge_chunks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id UUID NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+        chunk_index INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        embedding DOUBLE PRECISION[] NOT NULL,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        class_id UUID REFERENCES classes(id) ON DELETE CASCADE,
+        chapter TEXT NOT NULL,
+        doc_type TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS knowledge_chunks_scope_idx
+        ON knowledge_chunks (subject_id, doc_type, chapter);
+
+      CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (student_id, subject_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_chat_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        session_id UUID NOT NULL REFERENCES ai_chat_sessions(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+        content TEXT NOT NULL,
+        band TEXT,
+        mode TEXT,
+        chapter TEXT,
+        sources JSONB,
+        question_message_id UUID REFERENCES ai_chat_messages(id) ON DELETE SET NULL,
+        escalated_ticket_id UUID REFERENCES doubt_tickets(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+      );
+      CREATE INDEX IF NOT EXISTS ai_chat_messages_session_idx
+        ON ai_chat_messages (session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS ai_doubt_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        subject_id UUID NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        chapter TEXT NOT NULL,
+        band TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS ai_doubt_logs_subject_idx
+        ON ai_doubt_logs (subject_id, chapter, created_at);
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {

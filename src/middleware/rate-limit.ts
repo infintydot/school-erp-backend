@@ -69,7 +69,7 @@ export interface RateLimitOptions {
   keyGenerator?: (c: Context<AppEnv>) => string;
 }
 
-function defaultClientKey(c: Context<AppEnv>): string {
+export function clientIpKey(c: Context<AppEnv>): string {
   const forwarded = c.req.header('x-forwarded-for');
   if (forwarded) {
     const firstIp = forwarded.split(',')[0]?.trim();
@@ -81,7 +81,7 @@ function defaultClientKey(c: Context<AppEnv>): string {
 export function createRateLimiter(options: RateLimitOptions): MiddlewareHandler<AppEnv> {
   const store = options.store ?? new InMemoryRateLimitStore();
   const keyPrefix = options.keyPrefix ?? 'global';
-  const keyGenerator = options.keyGenerator ?? defaultClientKey;
+  const keyGenerator = options.keyGenerator ?? clientIpKey;
 
   return async (c, next) => {
     const key = `${keyPrefix}:${keyGenerator(c)}`;

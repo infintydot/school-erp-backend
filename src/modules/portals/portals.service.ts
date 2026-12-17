@@ -1,4 +1,13 @@
-import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNotNull, or, sql } from 'drizzle-orm';
+import { buildStudentProgress, type StudentProgressView } from './student-progress.js';
+import {
+  buildGoalsView,
+  deleteSubjectGoal,
+  saveSubjectGoal,
+  type GoalsView,
+  type SubjectGoalItem,
+} from '../goals/goals.service.js';
+export type { StudentProgressView } from './student-progress.js';
 import {
   aiSmartNotes,
   announcements,
@@ -62,28 +71,6 @@ export interface StudentDashboardView {
   }>;
 }
 
-export interface StudentProgressView {
-  overallAveragePercentage: number;
-  subjectTrends: Array<{
-    subjectId: string;
-    subjectName: string;
-    examsCount: number;
-    averagePercentage: number;
-    latestPercentage: number;
-    latestBucket: string;
-  }>;
-  recentExams: Array<{
-    examId: string;
-    title: string;
-    examType: string;
-    examDate: string;
-    subjectName: string;
-    marksObtained: number;
-    maxMarks: number;
-    percentage: number;
-    bucket: string;
-  }>;
-}
 
 export interface ParentChildSummary {
   id: string;
@@ -110,6 +97,7 @@ export interface ParentChildOverview {
     maxMarks: number;
     percentage: number;
     bucket: string;
+    isAbsent: boolean;
     examDate: string;
   }>;
   latestBehavior: {
@@ -153,6 +141,24 @@ export interface PortalsService {
   // Tier 3C: Student Portal
   getStudentDashboard(tenant: TenantContext, studentAuthUserId: string): Promise<StudentDashboardView>;
   getStudentProgress(tenant: TenantContext, studentAuthUserId: string): Promise<StudentProgressView>;
+  getStudentGoals(tenant: TenantContext, studentAuthUserId: string): Promise<GoalsView>;
+  setStudentGoal(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+    targetPercentage: number,
+  ): Promise<{ subject: SubjectGoalItem; hint: string | null }>;
+  deleteStudentGoal(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+  ): Promise<GoalsView>;
+  getChildGoals(tenant: TenantContext, parentAuthUserId: string, studentId: string): Promise<GoalsView>;
+  getChildProgress(
+    tenant: TenantContext,
+    parentAuthUserId: string,
+    studentId: string,
+  ): Promise<StudentProgressView>;
   createStudentDoubt(
     tenant: TenantContext,
     studentAuthUserId: string,
@@ -340,82 +346,61 @@ export class PgPortalsService implements PortalsService {
   ): Promise<StudentProgressView> {
     return withTenantDb(tenant.schemaName, async (db) => {
       const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
+      return buildStudentProgress(db, student.id, { publishedOnly: true });
+    });
+  }
 
-      const rows = await db
-        .select({
-          examId: exams.id,
-          title: exams.title,
-          examType: exams.examType,
-          examDate: exams.examDate,
-          subjectId: subjects.id,
-          subjectName: subjects.name,
-          marksObtained: examMarks.marksObtained,
-          maxMarks: exams.maxMarks,
-          percentage: examMarks.percentage,
-          bucket: examMarks.bucket,
-        })
-        .from(examMarks)
-        .innerJoin(exams, eq(examMarks.examId, exams.id))
-        .innerJoin(subjects, eq(exams.subjectId, subjects.id))
-        .where(eq(examMarks.studentId, student.id))
-        .orderBy(desc(exams.examDate));
+  async getStudentGoals(tenant: TenantContext, studentAuthUserId: string): Promise<GoalsView> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
+      return buildGoalsView(db, student);
+    });
+  }
 
-      const subjectMap = new Map<
-        string,
-        {
-          subjectId: string;
-          subjectName: string;
-          sum: number;
-          count: number;
-          latestPercentage: number;
-          latestBucket: string;
-        }
-      >();
+  async setStudentGoal(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+    targetPercentage: number,
+  ): Promise<{ subject: SubjectGoalItem; hint: string | null }> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
+      return saveSubjectGoal(db, student, subjectId, targetPercentage, studentAuthUserId);
+    });
+  }
 
-      let grandSum = 0;
-      for (const row of rows) {
-        grandSum += row.percentage;
-        const existing = subjectMap.get(row.subjectId);
-        if (!existing) {
-          subjectMap.set(row.subjectId, {
-            subjectId: row.subjectId,
-            subjectName: row.subjectName,
-            sum: row.percentage,
-            count: 1,
-            latestPercentage: row.percentage,
-            latestBucket: row.bucket,
-          });
-        } else {
-          existing.sum += row.percentage;
-          existing.count += 1;
-        }
-      }
+  async deleteStudentGoal(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+  ): Promise<GoalsView> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
+      return deleteSubjectGoal(db, student, subjectId);
+    });
+  }
 
-      const subjectTrends = Array.from(subjectMap.values()).map((s) => ({
-        subjectId: s.subjectId,
-        subjectName: s.subjectName,
-        examsCount: s.count,
-        averagePercentage: Math.round((s.sum / s.count) * 100) / 100,
-        latestPercentage: s.latestPercentage,
-        latestBucket: s.latestBucket,
-      }));
+  /** A parent's view of a linked child's goals. Parents cannot set them. */
+  async getChildGoals(
+    tenant: TenantContext,
+    parentAuthUserId: string,
+    studentId: string,
+  ): Promise<GoalsView> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const child = await this.requireOwnedChild(db, parentAuthUserId, studentId);
+      return buildGoalsView(db, child);
+    });
+  }
 
-      return {
-        overallAveragePercentage:
-          rows.length > 0 ? Math.round((grandSum / rows.length) * 100) / 100 : 0,
-        subjectTrends,
-        recentExams: rows.slice(0, 30).map((r) => ({
-          examId: r.examId,
-          title: r.title,
-          examType: r.examType,
-          examDate: r.examDate,
-          subjectName: r.subjectName,
-          marksObtained: r.marksObtained,
-          maxMarks: r.maxMarks,
-          percentage: r.percentage,
-          bucket: r.bucket,
-        })),
-      };
+  /** A parent's child: published marks only, same shape as the student's own progress. */
+  async getChildProgress(
+    tenant: TenantContext,
+    parentAuthUserId: string,
+    studentId: string,
+  ): Promise<StudentProgressView> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const child = await this.requireOwnedChild(db, parentAuthUserId, studentId);
+      return buildStudentProgress(db, child.id, { publishedOnly: true });
     });
   }
 
@@ -630,12 +615,13 @@ export class PgPortalsService implements PortalsService {
             maxMarks: exams.maxMarks,
             percentage: examMarks.percentage,
             bucket: examMarks.bucket,
+            isAbsent: examMarks.isAbsent,
             examDate: exams.examDate,
           })
           .from(examMarks)
           .innerJoin(exams, eq(examMarks.examId, exams.id))
           .innerJoin(subjects, eq(exams.subjectId, subjects.id))
-          .where(eq(examMarks.studentId, child.id))
+          .where(and(eq(examMarks.studentId, child.id), isNotNull(exams.marksPublishedAt)))
           .orderBy(desc(exams.examDate))
           .limit(5),
         db

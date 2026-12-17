@@ -1,17 +1,23 @@
 import { BadRequestError } from '../../lib/errors.js';
 
-export type PerformanceBucket = 'weak' | 'average' | 'high';
+export type PerformanceBucket = 'weak' | 'average' | 'good' | 'high';
+/** What is stored per student: absent students get no performance group. */
+export type MarkBucket = PerformanceBucket | 'absent';
 
 export interface BucketCalculation {
   percentage: number;
   bucket: PerformanceBucket;
 }
 
+/** Lowest percentage of each group. The only place score bands are defined on the server. */
+export const BUCKET_MIN_PERCENTAGE = { average: 40, good: 66, high: 86 } as const;
+
 /**
- * Smart Student Bucketing Engine (Tier 3B & Layer 4 AI Adaptive Learning trigger):
- * - Weak:    < 40%    (triggers AI Smart Notes: short keyword notes & bullet flowcharts)
- * - Average: 40%–89.99%
- * - High:    >= 90%   (triggers HOTS questions & advanced reference suggestions)
+ * Smart Student Bucketing Engine:
+ * - Weak:    below 40%
+ * - Average: 40% to below 66%
+ * - Good:    66% to below 86%
+ * - High:    86% and above
  */
 export function computePercentageAndBucket(
   marksObtained: number,
@@ -25,8 +31,10 @@ export function computePercentageAndBucket(
   }
 
   const percentage = Math.round((marksObtained / maxMarks) * 10000) / 100;
-  const bucket: PerformanceBucket =
-    percentage < 40 ? 'weak' : percentage >= 90 ? 'high' : 'average';
+  let bucket: PerformanceBucket = 'weak';
+  if (percentage >= BUCKET_MIN_PERCENTAGE.high) bucket = 'high';
+  else if (percentage >= BUCKET_MIN_PERCENTAGE.good) bucket = 'good';
+  else if (percentage >= BUCKET_MIN_PERCENTAGE.average) bucket = 'average';
 
   return { percentage, bucket };
 }

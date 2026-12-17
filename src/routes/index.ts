@@ -12,6 +12,14 @@ import {
   createTeacherHomeworkRoutes,
 } from '../modules/homework/homework.routes.js';
 import type { HomeworkService } from '../modules/homework/homework.service.js';
+import {
+  createAiSettingsRoutes,
+  createDoubtChatRoutes,
+  createKnowledgeRoutes,
+} from '../modules/ai-doubts/ai-doubts.routes.js';
+import type { AiSettingsService } from '../modules/ai-doubts/ai-settings.service.js';
+import type { DoubtChatService } from '../modules/ai-doubts/doubt-chat.service.js';
+import type { KnowledgeService } from '../modules/ai-doubts/knowledge.service.js';
 import { createOnboardingRoutes } from '../modules/onboarding/onboarding.routes.js';
 import type { OnboardingService } from '../modules/onboarding/onboarding.service.js';
 import {
@@ -48,6 +56,9 @@ export interface ApiV1Deps {
   operationsService: OperationsService;
   onboardingService: OnboardingService;
   staffDocumentsService: StaffDocumentsService;
+  aiSettingsService: AiSettingsService;
+  knowledgeService: KnowledgeService;
+  doubtChatService: DoubtChatService;
   paymentWebhookSecret: string;
   baseDomain: string;
 }
@@ -60,6 +71,7 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
 
   // Tier 1: Master SaaS Control Panel (Super Admin only — no tenant resolution needed)
   api.route('/super-admin', createSuperAdminRoutes(deps.superAdminService));
+  api.route('/super-admin/ai', createAiSettingsRoutes(deps.aiSettingsService));
 
   const tenantResolver = createTenantResolver({
     repository: deps.tenantRepository,
@@ -91,6 +103,9 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   tenantScoped.route('/', createOperationsRoutes(deps.operationsService));
 
   // Tier 3A & 3B: Class Teacher & Subject Teacher Modules (Fees Strictly Hidden)
+  // Adaptive Doubt Chatbot (Phase 4). Mounted before the broader teacher/student routers.
+  tenantScoped.route('/teachers/knowledge', createKnowledgeRoutes(deps.knowledgeService));
+  tenantScoped.route('/student/ai-doubts', createDoubtChatRoutes(deps.doubtChatService));
   tenantScoped.route('/teachers', createTeachersRoutes(deps.teachersService));
   tenantScoped.route('/teachers/homework', createTeacherHomeworkRoutes(deps.homeworkService));
   tenantScoped.route('/teachers', createTeacherPortalFeederRoutes(deps.portalsService));

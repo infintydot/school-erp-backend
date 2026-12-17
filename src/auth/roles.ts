@@ -89,6 +89,8 @@ export const PERMISSIONS = [
   'ai_paper:generate',
   'doubts:resolve',
   'syllabus:manage',
+  'ai_knowledge:manage',
+  'ai_insights:read',
 
   // Tier 3C: Student
   'homework:read',
@@ -183,6 +185,8 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'saas:audit:read',
   ],
   SCHOOL_ADMIN: [
+    'ai_knowledge:manage',
+    'ai_insights:read',
     'school:dashboard:read',
     'school:master:manage',
     'school:academics:manage',
@@ -242,6 +246,10 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'parent_broadcast:send',
     'pta:manage',
     'timetable:manage',
+    // Own class only: teaching-access.ts checks who teaches what.
+    'marks:enter',
+    'marks:read',
+    'bucketing:read',
   ],
   SUBJECT_TEACHER: [
     'class:roster:read',
@@ -251,6 +259,8 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'ai_paper:generate',
     'doubts:resolve',
     'syllabus:manage',
+    'ai_knowledge:manage',
+    'ai_insights:read',
   ],
   STUDENT: [
     'attendance:read',

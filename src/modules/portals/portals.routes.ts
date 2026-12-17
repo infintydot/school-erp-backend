@@ -11,6 +11,7 @@ import {
   librarySearchQuerySchema,
 } from './portals.schemas.js';
 import type { PortalsService } from './portals.service.js';
+import { goalTargetSchema } from '../goals/goals.schemas.js';
 
 const uuidSchema = z.string().uuid('Invalid UUID parameter');
 
@@ -34,6 +35,30 @@ export function createStudentPortalRoutes(service: PortalsService): Hono<AppEnv>
     const user = c.get('authUser')!;
     const progress = await service.getStudentProgress(tenant, user.id);
     return c.json(okResponse(progress), 200);
+  });
+
+  routes.get('/goals', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const goals = await service.getStudentGoals(tenant, user.id);
+    return c.json(okResponse(goals), 200);
+  });
+
+  routes.put('/goals/:subjectId', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const subjectId = uuidSchema.parse(c.req.param('subjectId'));
+    const body = goalTargetSchema.parse(await c.req.json());
+    const result = await service.setStudentGoal(tenant, user.id, subjectId, body.targetPercentage);
+    return c.json(okResponse(result), 200);
+  });
+
+  routes.delete('/goals/:subjectId', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const subjectId = uuidSchema.parse(c.req.param('subjectId'));
+    const goals = await service.deleteStudentGoal(tenant, user.id, subjectId);
+    return c.json(okResponse(goals), 200);
   });
 
   routes.post('/doubts', async (c) => {
@@ -98,6 +123,22 @@ export function createParentPortalRoutes(service: PortalsService): Hono<AppEnv> 
     const studentId = uuidSchema.parse(c.req.param('studentId'));
     const overview = await service.getChildOverview(tenant, user.id, studentId);
     return c.json(okResponse(overview), 200);
+  });
+
+  routes.get('/children/:studentId/progress', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const studentId = uuidSchema.parse(c.req.param('studentId'));
+    const progress = await service.getChildProgress(tenant, user.id, studentId);
+    return c.json(okResponse(progress), 200);
+  });
+
+  routes.get('/children/:studentId/goals', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    const studentId = uuidSchema.parse(c.req.param('studentId'));
+    const goals = await service.getChildGoals(tenant, user.id, studentId);
+    return c.json(okResponse(goals), 200);
   });
 
   routes.get('/children/:studentId/attendance-activity', async (c) => {

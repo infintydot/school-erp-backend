@@ -122,7 +122,7 @@ When running in `development` mode (`npm run dev`), open these URLs in your brow
 | **Tier 2A: School Master** | `/api/v1/school/*`, `/academics/*`, `/staff`, `/students`, `/announcements` | Academic years, classes/sections, subjects, timetables, staff & student master, targeted notices |
 | **Tier 2B: Finance & Fees** | `/api/v1/fees/*`, `/api/v1/parent/children/:id/fees*` | Admin-only fee structures, ledgers, defaulters, offline/UPI payments, HMAC webhook auto-reconciliation, digital receipts |
 | **Tier 2B: Operations** | `/api/v1/hr/*`, `/expenses`, `/inventory`, `/transport/*` | Staff leaves & monthly LOP/PF payroll, school expenses, inventory stock alerts, live bus GPS tracking |
-| **Tier 3A & 3B: Teachers** | `/api/v1/teachers/*` | 30-sec bulk attendance, parent broadcasts, 5-star behavior ratings, PTA scheduler, bulk marks + Smart Bucketing (`<40` / `40–89` / `90+`), doubt queue, syllabus tracker |
+| **Tier 3A & 3B: Teachers** | `/api/v1/teachers/*` | 30-sec bulk attendance, parent broadcasts, 5-star behavior ratings, PTA scheduler, section-wise bulk marks with draft/publish + Smart Bucketing (`<40` / `40–65` / `66–85` / `86+`), doubt queue, syllabus tracker |
 | **Tier 3C: Student Portal** | `/api/v1/student/*` | Dashboard, timetable, homework & overdue alerts, progress trends, direct doubts, badges, digital library, AI Smart Notes |
 | **Tier 3D: Parent Portal** | `/api/v1/parent/*` | Multi-child overview snapshot (strict ownership check), attendance & behavior, teacher notes, PTA booking, fee pay, live bus tracking |
 

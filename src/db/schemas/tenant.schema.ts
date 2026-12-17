@@ -12,6 +12,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 /**
  * Tenant-scoped Drizzle schema.
@@ -366,6 +367,9 @@ export const exams = pgTable(
     instructions: text('instructions'),
     maxMarks: doublePrecision('max_marks').notNull().default(100),
     chapterTopic: text('chapter_topic'),
+    /** null = draft: students and parents must not see these marks. */
+    marksPublishedAt: timestamp('marks_published_at', { withTimezone: true }),
+    marksPublishedByUserId: text('marks_published_by_user_id'),
     createdByUserId: text('created_by_user_id').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -384,7 +388,7 @@ export const examMarks = pgTable(
       .references(() => students.id, { onDelete: 'cascade' }),
     marksObtained: doublePrecision('marks_obtained').notNull(),
     percentage: doublePrecision('percentage').notNull(),
-    bucket: text('bucket').notNull(), // weak (<40) | average (40-89.99) | high (>=90)
+    bucket: text('bucket').notNull(), // weak | average | good | high (see teachers/bucketing.ts) | absent
     isAbsent: boolean('is_absent').notNull().default(false),
     remarks: text('remarks'),
     enteredByUserId: text('entered_by_user_id').notNull(),
@@ -395,6 +399,69 @@ export const examMarks = pgTable(
     uniqueIndex('exam_marks_exam_student_uidx').on(table.examId, table.studentId),
     index('exam_marks_exam_bucket_idx').on(table.examId, table.bucket),
     index('exam_marks_student_idx').on(table.studentId),
+  ],
+);
+
+/** Question-pattern split of an exam, e.g. "2-Mark": 10 questions x 2 marks. Optional per exam. */
+export const examSections = pgTable(
+  'exam_sections',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    examId: uuid('exam_id')
+      .notNull()
+      .references(() => exams.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    label: text('label').notNull(),
+    marksPerQuestion: doublePrecision('marks_per_question').notNull(),
+    /** Questions the student has to answer ("any 4 of 6" = 4). */
+    questionCount: integer('question_count').notNull(),
+  },
+  (table) => [uniqueIndex('exam_sections_exam_position_uidx').on(table.examId, table.position)],
+);
+
+export const examSectionMarks = pgTable(
+  'exam_section_marks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    examMarkId: uuid('exam_mark_id')
+      .notNull()
+      .references(() => examMarks.id, { onDelete: 'cascade' }),
+    sectionId: uuid('section_id')
+      .notNull()
+      .references(() => examSections.id, { onDelete: 'cascade' }),
+    marksObtained: doublePrecision('marks_obtained').notNull(),
+  },
+  (table) => [
+    uniqueIndex('exam_section_marks_mark_section_uidx').on(table.examMarkId, table.sectionId),
+    index('exam_section_marks_section_idx').on(table.sectionId),
+  ],
+);
+
+/** A student's target for one subject in one academic year, as a percentage of total marks. */
+export const studentSubjectGoals = pgTable(
+  'student_subject_goals',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    academicYearId: uuid('academic_year_id')
+      .notNull()
+      .references(() => academicYears.id, { onDelete: 'cascade' }),
+    targetPercentage: integer('target_percentage').notNull(),
+    setByAuthUserId: text('set_by_auth_user_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('student_subject_goals_uidx').on(
+      table.studentId,
+      table.subjectId,
+      table.academicYearId,
+    ),
   ],
 );
 
@@ -1024,6 +1091,114 @@ export const staffDocuments = pgTable(
   ],
 );
 
+/**
+ * Adaptive Doubt Chatbot (Phase 4). Embeddings are stored as REAL[] and ranked in the app
+ * after filtering by subject, class, chapter and doc type. No vector extension is needed.
+ */
+export const knowledgeDocuments = pgTable(
+  'knowledge_documents',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'cascade' }),
+    chapter: text('chapter').notNull(),
+    docType: text('doc_type').notNull(),
+    title: text('title').notNull(),
+    bodyText: text('body_text').notNull(),
+    sourceFileName: text('source_file_name'),
+    status: text('status').notNull().default('draft'),
+    chunkCount: integer('chunk_count').notNull().default(0),
+    embeddingModel: text('embedding_model'),
+    uploadedByAuthUserId: text('uploaded_by_auth_user_id').notNull(),
+    publishedAt: timestamp('published_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('knowledge_documents_subject_idx').on(table.subjectId, table.chapter, table.status)],
+);
+
+export const knowledgeChunks = pgTable(
+  'knowledge_chunks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    documentId: uuid('document_id')
+      .notNull()
+      .references(() => knowledgeDocuments.id, { onDelete: 'cascade' }),
+    chunkIndex: integer('chunk_index').notNull(),
+    content: text('content').notNull(),
+    embedding: doublePrecision('embedding').array().notNull(),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'cascade' }),
+    chapter: text('chapter').notNull(),
+    docType: text('doc_type').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('knowledge_chunks_scope_idx').on(table.subjectId, table.docType, table.chapter)],
+);
+
+export const aiChatSessions = pgTable(
+  'ai_chat_sessions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('ai_chat_sessions_student_subject_uidx').on(table.studentId, table.subjectId)],
+);
+
+export const aiChatMessages = pgTable(
+  'ai_chat_messages',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    sessionId: uuid('session_id')
+      .notNull()
+      .references(() => aiChatSessions.id, { onDelete: 'cascade' }),
+    role: text('role').notNull(),
+    content: text('content').notNull(),
+    band: text('band'),
+    mode: text('mode'),
+    chapter: text('chapter'),
+    sources: jsonb('sources'),
+    /** For an answer: the id of the question it answers. Set in the same save. */
+    questionMessageId: uuid('question_message_id'),
+    escalatedTicketId: uuid('escalated_ticket_id').references(() => doubtTickets.id, {
+      onDelete: 'set null',
+    }),
+    // clock_timestamp() gives each row its own time, so messages written in one transaction keep their order.
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (table) => [index('ai_chat_messages_session_idx').on(table.sessionId, table.createdAt)],
+);
+
+export const aiDoubtLogs = pgTable(
+  'ai_doubt_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    chapter: text('chapter').notNull(),
+    band: text('band').notNull(),
+    mode: text('mode').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('ai_doubt_logs_subject_idx').on(table.subjectId, table.chapter, table.createdAt)],
+);
+
 export const tenantSchema = {
   schoolSettings,
   tenantAuditLogs,
@@ -1041,6 +1216,14 @@ export const tenantSchema = {
   ptaAppointments,
   exams,
   examMarks,
+  examSections,
+  examSectionMarks,
+  studentSubjectGoals,
+  knowledgeDocuments,
+  knowledgeChunks,
+  aiChatSessions,
+  aiChatMessages,
+  aiDoubtLogs,
   doubtTickets,
   syllabusTopics,
   homeworkAssignments,

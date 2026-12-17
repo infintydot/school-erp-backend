@@ -45,6 +45,12 @@ const envSchema = z.object({
     .url('BETTER_AUTH_URL must be a valid URL')
     .default('http://localhost:3000'),
 
+  // Adaptive Doubt Chatbot: AES-256-GCM key (32 random bytes, base64) that encrypts the Gemini API key
+  AI_SETTINGS_ENCRYPTION_KEY: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined)),
+
   // Payment Gateway Webhook Verification (Razorpay / Cashfree / UPI)
   PAYMENT_WEBHOOK_SECRET: z
     .string()

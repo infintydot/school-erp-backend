@@ -1,0 +1,188 @@
+import { AppError, BadRequestError, ServiceUnavailableError } from '../../lib/errors.js';
+
+/**
+ * Model-provider boundary. Services depend on this interface, so tests can use a fake
+ * and the app can switch providers without touching the doubt pipeline.
+ */
+export type EmbeddingTaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
+
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface GenerateTextInput {
+  model: string;
+  systemInstruction: string;
+  history: ChatTurn[];
+  userMessage: string;
+  maxOutputTokens?: number;
+}
+
+export interface EmbedInput {
+  model: string;
+  texts: string[];
+  taskType: EmbeddingTaskType;
+  dimensions: number;
+}
+
+export interface GeminiModelInfo {
+  id: string;
+  displayName: string;
+  supportedMethods: string[];
+}
+
+export interface AiProvider {
+  generateText(input: GenerateTextInput): Promise<string>;
+  embedTexts(input: EmbedInput): Promise<number[][]>;
+  extractPdfText(input: { model: string; pdfBase64: string }): Promise<string>;
+  listModels(): Promise<GeminiModelInfo[]>;
+}
+
+/** Raised when the provider rejects a call or returns nothing usable. Never includes the API key. */
+export class AiProviderError extends AppError {
+  constructor(message: string, statusCode = 502) {
+    super({ message, statusCode: statusCode as 502, code: 'AI_PROVIDER_ERROR' });
+  }
+}
+
+export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const EMBED_BATCH_LIMIT = 100;
+
+type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+interface GeminiTextPart {
+  text?: string;
+  inline_data?: { mime_type: string; data: string };
+}
+
+/** Gemini REST client. Uses the API key in the `x-goog-api-key` header only. */
+export class GeminiClient implements AiProvider {
+  constructor(
+    private readonly apiKey: string,
+    private readonly fetchImpl: FetchLike = (url, init) => fetch(url, init),
+    private readonly baseUrl: string = GEMINI_BASE_URL,
+  ) {}
+
+  private async call<T>(path: string, body?: unknown): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          'x-goog-api-key': this.apiKey,
+          'content-type': 'application/json',
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new ServiceUnavailableError('The AI service could not be reached. Please try again.');
+    }
+
+    const payload = (await response.json().catch(() => null)) as
+      | (T & { error?: { message?: string } })
+      | null;
+    if (!response.ok) {
+      const providerMessage = payload?.error?.message ?? `HTTP ${response.status}`;
+      throw new AiProviderError(`AI provider error: ${providerMessage}`, response.status === 429 ? 429 : 502);
+    }
+    if (!payload) throw new AiProviderError('AI provider returned an empty response');
+    return payload;
+  }
+
+  async generateText(input: GenerateTextInput): Promise<string> {
+    const contents = [
+      ...input.history.map((turn) => ({
+        role: turn.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: turn.content }],
+      })),
+      { role: 'user', parts: [{ text: input.userMessage }] },
+    ];
+    const payload = await this.call<{
+      candidates?: Array<{ content?: { parts?: GeminiTextPart[] }; finishReason?: string }>;
+      promptFeedback?: { blockReason?: string };
+    }>(`/models/${encodeURIComponent(input.model)}:generateContent`, {
+      systemInstruction: { parts: [{ text: input.systemInstruction }] },
+      contents,
+      generationConfig: {
+        temperature: 0.3,
+        maxOutputTokens: input.maxOutputTokens ?? 1024,
+      },
+    });
+    if (payload.promptFeedback?.blockReason) {
+      throw new AiProviderError('The AI service declined this question.', 422);
+    }
+    const text = (payload.candidates?.[0]?.content?.parts ?? [])
+      .map((part) => part.text ?? '')
+      .join('')
+      .trim();
+    if (!text) throw new AiProviderError('The AI service returned an empty answer.');
+    return text;
+  }
+
+  async embedTexts(input: EmbedInput): Promise<number[][]> {
+    const vectors: number[][] = [];
+    for (let start = 0; start < input.texts.length; start += EMBED_BATCH_LIMIT) {
+      const batch = input.texts.slice(start, start + EMBED_BATCH_LIMIT);
+      const modelName = `models/${input.model}`;
+      const payload = await this.call<{ embeddings?: Array<{ values?: number[] }> }>(
+        `/models/${encodeURIComponent(input.model)}:batchEmbedContents`,
+        {
+          requests: batch.map((text) => ({
+            model: modelName,
+            content: { parts: [{ text }] },
+            taskType: input.taskType,
+            outputDimensionality: input.dimensions,
+          })),
+        },
+      );
+      const embeddings = payload.embeddings ?? [];
+      if (embeddings.length !== batch.length) {
+        throw new AiProviderError('The AI service returned fewer embeddings than requested.');
+      }
+      for (const item of embeddings) {
+        if (!item.values || item.values.length !== input.dimensions) {
+          throw new AiProviderError('The AI service returned an embedding with the wrong size.');
+        }
+        vectors.push(item.values);
+      }
+    }
+    return vectors;
+  }
+
+  async extractPdfText(input: { model: string; pdfBase64: string }): Promise<string> {
+    const payload = await this.call<{
+      candidates?: Array<{ content?: { parts?: GeminiTextPart[] } }>;
+    }>(`/models/${encodeURIComponent(input.model)}:generateContent`, {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inline_data: { mime_type: 'application/pdf', data: input.pdfBase64 } },
+            {
+              text: 'Extract the complete text of this document exactly as written, in reading order. Keep headings and numbered questions. Output only the text.',
+            },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0, maxOutputTokens: 8192 },
+    });
+    const text = (payload.candidates?.[0]?.content?.parts ?? [])
+      .map((part) => part.text ?? '')
+      .join('')
+      .trim();
+    if (!text) throw new BadRequestError('No readable text was found in this PDF.');
+    return text;
+  }
+
+  async listModels(): Promise<GeminiModelInfo[]> {
+    const payload = await this.call<{
+      models?: Array<{ name: string; displayName?: string; supportedGenerationMethods?: string[] }>;
+    }>('/models?pageSize=1000');
+    return (payload.models ?? []).map((model) => ({
+      id: model.name.replace(/^models\//, ''),
+      displayName: model.displayName ?? model.name,
+      supportedMethods: model.supportedGenerationMethods ?? [],
+    }));
+  }
+}

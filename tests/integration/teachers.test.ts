@@ -192,7 +192,7 @@ function createMockTeachersService(): TeachersService {
         examDate: input.examDate,
         maxMarks: input.maxMarks,
         chapterTopic: input.chapterTopic ?? null,
-        createdByUserId: actor,
+        createdByUserId: actor.userId,
         createdAt: NOW,
       };
     },
@@ -203,7 +203,9 @@ function createMockTeachersService(): TeachersService {
       return {
         examId,
         totalEntered: 2,
-        bucketCounts: { weak: 1, average: 0, high: 1 },
+        absentCount: 0,
+        clearedCount: 0,
+        bucketCounts: { weak: 1, average: 0, good: 0, high: 1 },
         weakStudentIds: [STUDENT_1],
         highStudentIds: [STUDENT_2],
       };
@@ -218,10 +220,11 @@ function createMockTeachersService(): TeachersService {
           maxMarks: 100,
           chapterTopic: 'Quadratic Equations',
         },
-        stats: { totalStudents: 2, averagePercentage: 65, highestMarks: 95, lowestMarks: 35 },
+        stats: { totalStudents: 2, absentCount: 0, averagePercentage: 65, highestMarks: 95, lowestMarks: 35 },
         buckets: {
           weak: [{ studentId: STUDENT_1, fullName: 'Arjun', rollNumber: '01', marksObtained: 35, percentage: 35 }],
           average: [],
+          good: [],
           high: [{ studentId: STUDENT_2, fullName: 'Priya', rollNumber: '02', marksObtained: 95, percentage: 95 }],
         },
       };
@@ -240,7 +243,7 @@ function createMockTeachersService(): TeachersService {
         question: 'How to factorize?',
         status: 'resolved',
         answer: input.answer,
-        resolvedByUserId: actor,
+        resolvedByUserId: actor.userId,
         resolvedAt: NOW,
         createdAt: NOW,
         updatedAt: NOW,
@@ -368,13 +371,13 @@ describe('Phase 5: Tier 3A (Class Teacher) & Tier 3B (Subject Teacher)', () => {
     });
     expect(ptaRes.status).toBe(200);
 
-    // Pure Class Teacher (without SUBJECT_TEACHER secondary role) cannot enter marks
-    const marksDenied = await app.request(`/api/v1/teachers/exams/${EXAM_ID}/marks/bulk`, {
+    // Class Teachers may enter marks; the service limits them to their own class.
+    const marksRes = await app.request(`/api/v1/teachers/exams/${EXAM_ID}/marks/bulk`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({ entries: [{ studentId: STUDENT_1, marksObtained: 80 }] }),
     });
-    expect(marksDenied.status).toBe(403);
+    expect(marksRes.status).toBe(200);
 
     cleanup();
   });
@@ -434,5 +437,72 @@ describe('Phase 5: Tier 3A (Class Teacher) & Tier 3B (Subject Teacher)', () => {
     expect(dualMarksRes.status).toBe(200);
 
     cleanup();
+  });
+
+  it('checks marks and section input before it reaches the service', async () => {
+    const { app, cleanup } = buildTestApp();
+    const send = (method: string, path: string, body: object) =>
+      app.request(`/api/v1/teachers${path}`, {
+        method,
+        headers: {
+          'X-Tenant-Slug': 'st-marys',
+          'x-test-session': 'subject-teacher',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    const exam = {
+      academicYearId: YEAR_ID,
+      classId: CLASS_ID,
+      subjectId: SUBJECT_ID,
+      title: 'Monthly Test',
+      examType: 'monthly',
+      examDate: '2026-07-15',
+    };
+    const sections = [
+      { label: '1-Mark', marksPerQuestion: 1, questionCount: 10 },
+      { label: '5-Mark', marksPerQuestion: 5, questionCount: 4 },
+    ];
+
+    const created = await send('POST', '/exams', { ...exam, sections });
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as { data: { maxMarks: number } }).data.maxMarks).toBe(30);
+    expect((await send('POST', '/exams', { ...exam, sections, maxMarks: 50 })).status).toBe(400);
+    expect((await send('POST', '/exams', { ...exam, sections: [sections[0], sections[0]] })).status).toBe(400);
+
+    const entry = { studentId: STUDENT_1, marksObtained: 5 };
+    const bulk = `/exams/${EXAM_ID}/marks/bulk`;
+    expect((await send('PUT', bulk, { entries: [] })).status).toBe(400);
+    expect((await send('PUT', bulk, { entries: [entry, entry] })).status).toBe(400);
+    cleanup();
+  });
+
+  it('counts requests per signed-in person, not per shared school network', async () => {
+    const store = new InMemoryRateLimitStore();
+    const app = createApp({
+      env: { ...testEnv, RATE_LIMIT_MAX_REQUESTS: 1 },
+      tenantRepository: mockTenantRepo,
+      teachersService: createMockTeachersService(),
+      checkDbHealth: async () => ({ ok: true, latencyMs: 1 }),
+      rateLimitStore: store,
+      sessionResolver,
+    });
+    const get = async (session?: string) =>
+      (
+        await app.request('/api/v1/teachers/exams', {
+          headers: {
+            'X-Tenant-Slug': 'st-marys',
+            'x-forwarded-for': '203.0.113.7',
+            ...(session ? { 'x-test-session': session } : {}),
+          },
+        })
+      ).status;
+
+    expect(await get('subject-teacher')).toBe(200);
+    expect(await get('class-teacher')).toBe(200);
+    expect(await get('subject-teacher')).toBe(429);
+    expect(await get()).toBe(401);
+    expect(await get()).toBe(429);
+    store.dispose();
   });
 });

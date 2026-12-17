@@ -51,7 +51,7 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       { name: 'Tier 2B: Finance & Fees', description: 'Exclusive Admin fee management, Parent UPI checkout & HMAC webhook reconciliation (Strictly hidden from teachers)' },
       { name: 'Tier 2B: Operations', description: 'Staff HR/Payroll, Expenses, Inventory & Live Bus GPS Tracking' },
       { name: 'Tier 3A: Class Teacher', description: 'Bulk daily attendance, structured parent broadcasts, 5-star behavior ratings & PTA management' },
-      { name: 'Tier 3B: Subject Teacher', description: 'Exams, Excel-style bulk marks, Smart Student Bucketing (<40 / 40-89 / 90+), doubts & syllabus tracker' },
+      { name: 'Tier 3B: Subject Teacher', description: 'Exams, Excel-style bulk marks, Smart Student Bucketing (<40 / 40-65 / 66-85 / 86+), doubts & syllabus tracker' },
       { name: 'Tier 3C: Student Portal', description: 'PWA student dashboard, homework, progress, doubts, badges, digital library & AI Smart Notes' },
       { name: 'Tier 3D: Parent Portal', description: 'PWA parent 3-second child snapshot, attendance/behavior, fees, PTA booking & live bus tracking' },
     ],
@@ -102,6 +102,16 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       },
 
       // --- Tier 1: Super Admin ---
+      '/api/v1/super-admin/ai/settings': {
+        get: { tags: ['Tier 1: Super Admin'], summary: 'Platform AI settings (Gemini). Never returns the API key, only a hint.', responses: okResp() },
+        put: { tags: ['Tier 1: Super Admin'], summary: 'Update AI settings: enable flag, models, embedding size, or the write-only API key', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: okResp() },
+      },
+      '/api/v1/super-admin/ai/models': {
+        get: { tags: ['Tier 1: Super Admin'], summary: 'List Gemini chat and embedding models (live when a key is saved, otherwise a fallback list)', responses: okResp() },
+      },
+      '/api/v1/super-admin/ai/test': {
+        post: { tags: ['Tier 1: Super Admin'], summary: 'Check the saved Gemini key with one chat call and one embedding call', responses: okResp() },
+      },
       '/api/v1/super-admin/overview': {
         get: { tags: ['Tier 1: Super Admin'], summary: 'Master SaaS platform overview metrics', responses: okResp() },
       },
@@ -415,28 +425,120 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       '/api/v1/teachers/exams': {
         post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create exam (Daily / Monthly / Quarterly / Half-Yearly)', parameters: [tenantHeaderParam], responses: createdResp() },
       },
-      '/api/v1/teachers/exams/{examId}/marks/bulk': {
+      '/api/v1/teachers/exams/{examId}/sections': {
         put: {
           tags: ['Tier 3B: Subject Teacher'],
-          summary: 'Excel-style bulk marks entry + automatic Smart Bucketing (<40 / 40-89 / 90+)',
+          summary: 'Set the question pattern of an exam (must add up to its max marks)',
           parameters: [
             tenantHeaderParam,
             { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
-          requestBody: jsonBody({ entries: [{ studentId: 'uuid', marksObtained: 35 }] }),
+          requestBody: jsonBody({
+            sections: [{ label: '1-Mark', marksPerQuestion: 1, questionCount: 10 }],
+            clearMarks: false,
+          }),
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/analytics/class': {
+        get: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Class results for one subject: bands, averages and section strengths per exam',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'classId', in: 'query', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'subjectId', in: 'query', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/students/{studentId}/progress': {
+        get: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'One student\'s marks in a class you teach, drafts included',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'studentId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/exams/{examId}/marks': {
+        get: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Marks entry sheet: sections, class list and saved marks',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/exams/{examId}/marks/publish': {
+        post: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Publish marks to students and parents',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody({ allowMissing: false }),
+          responses: okResp(),
+        },
+        delete: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Take published marks back to draft',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/teachers/exams/{examId}/marks/bulk': {
+        put: {
+          tags: ['Tier 3B: Subject Teacher'],
+          summary: 'Excel-style bulk marks entry + automatic Smart Bucketing (<40 / 40-65 / 66-85 / 86+)',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody({
+            entries: [
+              { studentId: 'uuid', sectionMarks: [{ sectionId: 'uuid', marksObtained: 8 }] },
+              { studentId: 'uuid', isAbsent: true },
+            ],
+            clearStudentIds: [],
+          }),
           responses: okResp(),
         },
       },
       '/api/v1/teachers/exams/{examId}/bucketing': {
         get: {
           tags: ['Tier 3B: Subject Teacher'],
-          summary: 'Get Weak / Average / High student buckets & exam statistics',
+          summary: 'Get Weak / Average / Good / High student buckets & exam statistics',
           parameters: [
             tenantHeaderParam,
             { name: 'examId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
           responses: okResp(),
         },
+      },
+      '/api/v1/teachers/knowledge/documents': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'List knowledge documents for a subject (teacher notes, Q&A, marking scheme)', parameters: [tenantHeaderParam], responses: okResp() },
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create a draft knowledge document from pasted text', parameters: [tenantHeaderParam], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: createdResp() },
+      },
+      '/api/v1/teachers/knowledge/documents/pdf': {
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create a draft knowledge document from a PDF (multipart, text read by Gemini, max 10 MB)', parameters: [tenantHeaderParam], responses: createdResp() },
+      },
+      '/api/v1/teachers/knowledge/documents/{documentId}/publish': {
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Publish a draft: split into chunks, embed with Gemini, make available to the chatbot', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/teachers/knowledge/documents/{documentId}/archive': {
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Archive a document and remove its indexed chunks', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/teachers/knowledge/insights': {
+        get: { tags: ['Tier 3B: Subject Teacher'], summary: 'Doubt counts by chapter for the last 7 days, with alerts when 3+ students ask about a chapter with no notes', parameters: [tenantHeaderParam], responses: okResp() },
       },
       '/api/v1/teachers/doubts': {
         get: { tags: ['Tier 3B: Subject Teacher'], summary: 'List student doubt ticketing queue', parameters: [tenantHeaderParam], responses: okResp() },
@@ -491,6 +593,15 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       },
 
       // --- Tier 3C: Student Portal ---
+      '/api/v1/student/ai-doubts/history': {
+        get: { tags: ['Tier 3C: Student Portal'], summary: 'Adaptive doubt chat history for one subject (last 60 messages)', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/student/ai-doubts/messages': {
+        post: { tags: ['Tier 3C: Student Portal'], summary: 'Ask a doubt. Off-topic messages get a polite refusal without a model call.', parameters: [tenantHeaderParam], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: createdResp() },
+      },
+      '/api/v1/student/ai-doubts/messages/{messageId}/escalate': {
+        post: { tags: ['Tier 3C: Student Portal'], summary: 'Send an answered doubt to the subject teacher queue (idempotent)', parameters: [tenantHeaderParam], responses: okResp() },
+      },
       '/api/v1/student/dashboard': {
         get: { tags: ['Tier 3C: Student Portal'], summary: 'Student profile, teacher directory & timetable', parameters: [tenantHeaderParam], responses: okResp() },
       },
@@ -533,6 +644,29 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       '/api/v1/student/progress': {
         get: { tags: ['Tier 3C: Student Portal'], summary: 'Exam marks & subject-wise performance trends', parameters: [tenantHeaderParam], responses: okResp() },
       },
+      '/api/v1/student/goals': {
+        get: { tags: ['Tier 3C: Student Portal'], summary: 'Subject goals with gap, milestone, recovery plan and guidance (published marks only)', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/student/goals/{subjectId}': {
+        put: {
+          tags: ['Tier 3C: Student Portal'],
+          summary: 'Set or change a subject target (0-100 % of total marks); subject must be taken by the class',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'subjectId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+        delete: {
+          tags: ['Tier 3C: Student Portal'],
+          summary: 'Remove a subject target (guidance is kept)',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'subjectId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
       '/api/v1/student/doubts': {
         get: { tags: ['Tier 3C: Student Portal'], summary: 'View submitted & resolved doubts', parameters: [tenantHeaderParam], responses: okResp() },
         post: { tags: ['Tier 3C: Student Portal'], summary: 'Post direct subject doubt (auto-routed to Subject Teacher)', parameters: [tenantHeaderParam], responses: createdResp() },
@@ -555,6 +689,28 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
         get: {
           tags: ['Tier 3D: Parent Portal'],
           summary: '3-second child overview snapshot (strict ownership check)',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'studentId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/parent/children/{studentId}/progress': {
+        get: {
+          tags: ['Tier 3D: Parent Portal'],
+          summary: 'Published marks for charts: subject trends and section strengths',
+          parameters: [
+            tenantHeaderParam,
+            { name: 'studentId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResp(),
+        },
+      },
+      '/api/v1/parent/children/{studentId}/goals': {
+        get: {
+          tags: ['Tier 3D: Parent Portal'],
+          summary: "Child's subject goals and recent averages (strict ownership check)",
           parameters: [
             tenantHeaderParam,
             { name: 'studentId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
