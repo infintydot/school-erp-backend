@@ -253,7 +253,7 @@ export class PgDoubtChatService implements DoubtChatService {
       });
     }
 
-    const runtime = await this.ai.getRuntime();
+    const runtime = await this.ai.getRuntime(tenant.id);
 
     // 1. Context: student, subject, band from the marks engine, and recent history.
     const context = await withTenantDb(tenant.schemaName, async (db) => {

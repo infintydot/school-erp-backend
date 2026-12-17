@@ -93,3 +93,126 @@ export function topN(counts: Map<string, number>, n: number): string[] {
     .slice(0, n)
     .map(([label]) => label);
 }
+
+/** Time ranges the analytics pages offer. `contract` runs from the contract start to today. */
+export const USAGE_RANGES = ['7d', '30d', '90d', 'contract'] as const;
+export type UsageRange = (typeof USAGE_RANGES)[number];
+
+const RANGE_DAYS: Record<Exclude<UsageRange, 'contract'>, number> = { '7d': 7, '30d': 30, '90d': 90 };
+const DEFAULT_CONTRACT_DAYS = 365;
+/** Longer windows are grouped by month, so a chart never has to draw hundreds of points. */
+const MAX_DAILY_POINTS = 92;
+
+export interface UsageWindow {
+  /** First and last calendar dates, both included. */
+  from: string;
+  to: string;
+  bucket: 'day' | 'month';
+}
+
+export function addDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+/** Days from one date to another. The same date gives 0. */
+export function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/** The dates a range covers. Without a contract, `contract` means the last 365 days. */
+export function usageWindow(range: UsageRange, today: string, contractStart: string | null): UsageWindow {
+  let from: string;
+  if (range === 'contract') {
+    from = contractStart ?? addDays(today, 1 - DEFAULT_CONTRACT_DAYS);
+    if (from > today) from = today;
+  } else {
+    from = addDays(today, 1 - RANGE_DAYS[range]);
+  }
+  return { from, to: today, bucket: daysBetween(from, today) + 1 > MAX_DAILY_POINTS ? 'month' : 'day' };
+}
+
+/** Every day (YYYY-MM-DD) or month (YYYY-MM) in the window, so days with no usage still show as zero. */
+export function bucketsIn(window: UsageWindow): string[] {
+  const buckets: string[] = [];
+  if (window.bucket === 'day') {
+    for (let day = window.from; day <= window.to; day = addDays(day, 1)) buckets.push(day);
+    return buckets;
+  }
+  let [year, month] = window.from.split('-').map(Number) as [number, number];
+  const last = window.to.slice(0, 7);
+  for (;;) {
+    const key = `${year}-${String(month).padStart(2, '0')}`;
+    if (key > last) return buckets;
+    buckets.push(key);
+    month += 1;
+    if (month > 12) {
+      month = 1;
+      year += 1;
+    }
+  }
+}
+
+/** The bucket a calendar date belongs to. */
+export function bucketOf(date: string, window: UsageWindow): string {
+  return window.bucket === 'month' ? date.slice(0, 7) : date;
+}
+
+/** Forecasts look at recent use only, so a quiet holiday month does not hide a busy term. */
+export const FORECAST_DAYS = 30;
+
+export interface AllowanceForecast {
+  averagePerDay: number;
+  /** The date the allowance runs out at the recent pace. Null when it lasts until the contract ends. */
+  runsOutOn: string | null;
+}
+
+/** Null when there is no recent use to project from, or nothing left to project. */
+export function forecastAllowance(input: {
+  creditsRemaining: number;
+  recentCredits: number;
+  recentDays: number;
+  today: string;
+  contractEnd: string;
+}): AllowanceForecast | null {
+  if (input.recentCredits <= 0 || input.recentDays <= 0 || input.creditsRemaining <= 0) return null;
+  const perDay = input.recentCredits / input.recentDays;
+  const daysLeft = Math.floor(input.creditsRemaining / perDay);
+  const daysToEnd = daysBetween(input.today, input.contractEnd);
+  return {
+    averagePerDay: Math.round(perDay * 10) / 10,
+    runsOutOn: daysLeft < daysToEnd ? addDays(input.today, daysLeft) : null,
+  };
+}
+
+/** Why a plan cannot pay for a call today. Null when it can. */
+export function planBlocker(
+  plan: { status: string; contractStart: string; contractEnd: string; creditAllowance: number; creditsUsed: number } | null,
+  today: string,
+): ReserveFailure | null {
+  if (!plan) return 'no_plan';
+  if (plan.status !== 'active') return 'suspended';
+  if (today < plan.contractStart) return 'not_started';
+  if (today > plan.contractEnd) return 'expired';
+  return plan.creditsUsed >= plan.creditAllowance ? 'exhausted' : null;
+}
+
+/** The first thing that stops AI from working for a school, in the order a real call checks them. */
+export type SchoolAiStatus = 'live' | 'school_inactive' | 'platform_off' | 'school_off' | 'no_key' | 'no_rates' | ReserveFailure;
+
+export function schoolAiStatus(input: {
+  schoolStatus: string;
+  platformEnabled: boolean;
+  schoolEnabled: boolean;
+  hasKey: boolean;
+  hasRates: boolean;
+  planBlocker: ReserveFailure | null;
+}): SchoolAiStatus {
+  if (input.schoolStatus !== 'active') return 'school_inactive';
+  if (!input.platformEnabled) return 'platform_off';
+  if (!input.schoolEnabled) return 'school_off';
+  if (!input.hasKey) return 'no_key';
+  if (!input.hasRates) return 'no_rates';
+  return input.planBlocker ?? 'live';
+}

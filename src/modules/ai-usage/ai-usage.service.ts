@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import {
   aiClassControls,
   aiDoubtLogs,
@@ -11,53 +11,82 @@ import {
   subjectTeacherAssignments,
 } from '../../db/schemas/tenant.schema.js';
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
-import { withTenantDb } from '../../db/tenant/tenant-db.js';
+import { withTenantDb, type TenantDb } from '../../db/tenant/tenant-db.js';
 import { ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import type { TeachersActor } from '../teachers/teaching-access.js';
+import {
+  creditsByBucket,
+  inWindow,
+  questionsByBucket,
+  topTopics,
+  usageBySubject,
+  type SubjectUsage,
+  type TopicCount,
+} from './ai-usage.analytics.js';
 import { listControlAudit, setClassAi, setStudentAi } from './ai-controls.js';
-import { localDate, splitPrice, topN, type ModelRate } from './ai-usage.rules.js';
-import type { AiUsageStore, PlanInput, SchoolPlan } from './ai-usage.store.js';
+import { planForecast, planView, type PlanView } from './ai-usage.owner.js';
+import {
+  bucketsIn,
+  localDate,
+  topN,
+  usageWindow,
+  type AllowanceForecast,
+  type UsageRange,
+  type UsageWindow,
+} from './ai-usage.rules.js';
+import type { AiUsageStore } from './ai-usage.store.js';
 
-const DEFAULT_WINDOW_DAYS = 365;
-const TOP_TOPICS = 3;
-const SCHOOL_TIMEZONE = 'Asia/Kolkata';
+/** Topics shown beside a class or a student, and in the topic charts. */
+const ROW_TOPICS = 3;
+const CHART_TOPICS = 10;
 
 function requireSchoolAdmin(actor: TeachersActor): void {
   if (!actor.effectiveRoles.includes('SCHOOL_ADMIN')) throw new ForbiddenError('Only the school admin can view this');
 }
 
-/** Start of the window for school usage: the contract start, or the last year when there is no plan. */
-function windowStart(plan: SchoolPlan | null, now: Date): string {
-  if (plan) return plan.contractStart;
-  return new Date(now.getTime() - DEFAULT_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+export interface TrendPoint {
+  date: string;
+  questions: number;
+  credits: number;
 }
 
-function planView(plan: SchoolPlan, now: Date) {
-  return {
-    creditAllowance: plan.creditAllowance,
-    creditsUsed: plan.creditsUsed,
-    creditsRemaining: Math.max(0, plan.creditAllowance - plan.creditsUsed),
-    percentUsed: plan.creditAllowance > 0 ? Math.round((plan.creditsUsed / plan.creditAllowance) * 1000) / 10 : 0,
-    contractStart: plan.contractStart,
-    contractEnd: plan.contractEnd,
-    status: plan.status,
-    expired: plan.contractEnd < localDate(now, SCHOOL_TIMEZONE),
-  };
+export interface SchoolUsageClassRow {
+  classId: string;
+  className: string;
+  aiEnabled: boolean;
+  questions: number;
+  askingStudents: number;
+  credits: number;
+  /** This class's part of the yearly allowance, counted from the contract start. Null without a plan. */
+  allowancePercent: number | null;
+  topTopics: string[];
 }
 
 export interface SchoolUsageView {
-  since: string;
-  plan: ReturnType<typeof planView> | null;
-  totals: { questions: number; credits: number; askingStudents: number };
-  classes: Array<{
-    classId: string;
-    className: string;
-    aiEnabled: boolean;
+  window: UsageWindow;
+  plan: PlanView | null;
+  forecast: AllowanceForecast | null;
+  totals: {
     questions: number;
-    askingStudents: number;
     credits: number;
-    topTopics: string[];
-  }>;
+    askingStudents: number;
+    /** Credits with no class, such as a teacher's PDF upload. Included in `credits`. */
+    unassignedCredits: number;
+  };
+  trend: TrendPoint[];
+  classes: SchoolUsageClassRow[];
+  subjects: SubjectUsage[];
+  topics: TopicCount[];
+}
+
+export interface SchoolClassUsageView {
+  classId: string;
+  className: string;
+  window: UsageWindow;
+  totals: { questions: number; credits: number; askingStudents: number; students: number };
+  trend: TrendPoint[];
+  subjects: SubjectUsage[];
+  topics: TopicCount[];
 }
 
 export interface TeacherStudentUsageRow {
@@ -72,39 +101,59 @@ export interface TeacherStudentUsageRow {
   classAiEnabled: boolean;
 }
 
-export interface OwnerSchoolRow {
-  tenantId: string;
-  slug: string;
-  name: string;
-  status: string;
-  plan: (ReturnType<typeof planView> & {
-    priceAmountInr: number;
-    taxPercent: number;
-    priceIncludesTax: boolean;
-    netInr: number;
-    taxInr: number;
-    totalInr: number;
-  }) | null;
-  costToDateInr: number;
-  requestsToDate: number;
-  /** Net price minus the Gemini cost so far, in INR. Null when there is no plan. */
-  marginToDateInr: number | null;
+export interface TeacherSubjectUsageView {
+  subjectName: string;
+  window: UsageWindow;
+  /** Every class the teacher teaches this subject in, also when the rest is filtered to one of them. */
+  classes: Array<{ classId: string; className: string }>;
+  totals: { questions: number; askingStudents: number; students: number };
+  trend: Array<{ date: string; questions: number }>;
+  topics: TopicCount[];
+  students: TeacherStudentUsageRow[];
 }
 
+export interface TeacherStudentUsageView {
+  studentId: string;
+  fullName: string;
+  className: string;
+  window: UsageWindow;
+  questions: number;
+  trend: Array<{ date: string; questions: number }>;
+  topics: TopicCount[];
+}
+
+/** What a school sees. Credits are shown to the school admin only; costs and prices are never included. */
 export class AiUsageService {
   constructor(
     private readonly store: AiUsageStore,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  /** School admin: allowance, plus usage and switches per class. Credits are shown; costs and prices are not. */
-  async schoolUsage(tenant: TenantContext, actor: TeachersActor): Promise<SchoolUsageView> {
-    requireSchoolAdmin(actor);
-    const now = this.now();
+  private async windowFor(tenant: TenantContext, range: UsageRange) {
+    const today = localDate(this.now(), tenant.timezone);
     const plan = await this.store.getPlan(tenant.id);
-    const since = windowStart(plan, now);
+    const contractStart = plan?.contractStart ?? null;
+    return {
+      today,
+      plan,
+      window: usageWindow(range, today, contractStart),
+      contract: usageWindow('contract', today, contractStart),
+    };
+  }
+
+  /** School admin: the allowance, and usage for the whole school and per class. */
+  async schoolUsage(
+    tenant: TenantContext,
+    actor: TeachersActor,
+    range: UsageRange = 'contract',
+  ): Promise<SchoolUsageView> {
+    requireSchoolAdmin(actor);
+    const zone = tenant.timezone;
+    const { today, plan, window, contract } = await this.windowFor(tenant, range);
+    const forecast = await planForecast(this.store, plan, today);
 
     return withTenantDb(tenant.schemaName, async (db) => {
+      const asked = inWindow(aiDoubtLogs.createdAt, window, zone);
       const classRows = await db
         .select({ id: classes.id, gradeName: classes.gradeName, section: classes.section })
         .from(classes)
@@ -119,63 +168,107 @@ export class AiUsageService {
           askingStudents: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int`,
         })
         .from(aiDoubtLogs)
-        .where(gte(aiDoubtLogs.createdAt, sql`${since}::date`))
+        .where(asked)
         .groupBy(aiDoubtLogs.classId);
+      const creditsIn = (range: UsageWindow) =>
+        sql<number>`coalesce(sum(${aiUsageEvents.credits}) FILTER (WHERE ${inWindow(aiUsageEvents.createdAt, range, zone)}), 0)::int`;
       const creditRows = await db
-        .select({
-          classId: aiUsageEvents.classId,
-          credits: sql<number>`coalesce(sum(${aiUsageEvents.credits}), 0)::int`,
-        })
+        .select({ classId: aiUsageEvents.classId, credits: creditsIn(window), contractCredits: creditsIn(contract) })
         .from(aiUsageEvents)
-        .where(gte(aiUsageEvents.createdAt, sql`${since}::date`))
         .groupBy(aiUsageEvents.classId);
       const topicRows = await db
+        .select({ key: aiDoubtLogs.classId, topic: aiDoubtLogs.chapter, count: sql<number>`count(*)::int` })
+        .from(aiDoubtLogs)
+        .where(asked)
+        .groupBy(aiDoubtLogs.classId, aiDoubtLogs.chapter);
+      const [overall] = await db
         .select({
-          classId: aiDoubtLogs.classId,
-          chapter: aiDoubtLogs.chapter,
-          count: sql<number>`count(*)::int`,
+          questions: sql<number>`count(*)::int`,
+          askingStudents: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int`,
         })
         .from(aiDoubtLogs)
-        .where(gte(aiDoubtLogs.createdAt, sql`${since}::date`))
-        .groupBy(aiDoubtLogs.classId, aiDoubtLogs.chapter);
-      const [asking] = await db
-        .select({ n: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int` })
-        .from(aiDoubtLogs)
-        .where(gte(aiDoubtLogs.createdAt, sql`${since}::date`));
+        .where(asked);
 
       const enabledByClass = new Map(controls.map((c) => [c.classId, c.enabled]));
       const questionsByClass = new Map(questionRows.map((r) => [r.classId, r]));
-      const creditsByClass = new Map(creditRows.map((r) => [r.classId, r.credits]));
-      const topicsByClass = new Map<string, Map<string, number>>();
-      for (const row of topicRows) {
-        if (!row.classId || !row.chapter) continue;
-        const topics = topicsByClass.get(row.classId) ?? new Map<string, number>();
-        topics.set(row.chapter, row.count);
-        topicsByClass.set(row.classId, topics);
-      }
-
-      const rows = classRows.map((cls) => {
-        const q = questionsByClass.get(cls.id);
-        return {
-          classId: cls.id,
-          className: `${cls.gradeName}-${cls.section}`,
-          aiEnabled: enabledByClass.get(cls.id) ?? true,
-          questions: q?.questions ?? 0,
-          askingStudents: q?.askingStudents ?? 0,
-          credits: creditsByClass.get(cls.id) ?? 0,
-          topTopics: topN(topicsByClass.get(cls.id) ?? new Map(), TOP_TOPICS),
-        };
-      });
+      const creditsByClass = new Map(creditRows.map((r) => [r.classId, r]));
+      const topicsByClass = topicsByKey(topicRows);
 
       return {
-        since,
-        plan: plan ? planView(plan, now) : null,
+        window,
+        plan: plan ? planView(plan, today) : null,
+        forecast,
         totals: {
-          questions: rows.reduce((sum, r) => sum + r.questions, 0),
-          credits: rows.reduce((sum, r) => sum + r.credits, 0),
-          askingStudents: asking?.n ?? 0,
+          questions: overall?.questions ?? 0,
+          askingStudents: overall?.askingStudents ?? 0,
+          credits: creditRows.reduce((sum, r) => sum + r.credits, 0),
+          unassignedCredits: creditsByClass.get(null)?.credits ?? 0,
         },
-        classes: rows,
+        trend: await usageTrend(db, window, zone),
+        classes: classRows.map((cls) => {
+          const q = questionsByClass.get(cls.id);
+          const c = creditsByClass.get(cls.id);
+          return {
+            classId: cls.id,
+            className: `${cls.gradeName}-${cls.section}`,
+            aiEnabled: enabledByClass.get(cls.id) ?? true,
+            questions: q?.questions ?? 0,
+            askingStudents: q?.askingStudents ?? 0,
+            credits: c?.credits ?? 0,
+            allowancePercent:
+              plan && plan.creditAllowance > 0
+                ? Math.round(((c?.contractCredits ?? 0) / plan.creditAllowance) * 1000) / 10
+                : null,
+            topTopics: topN(topicsByClass.get(cls.id) ?? new Map(), ROW_TOPICS),
+          };
+        }),
+        subjects: await usageBySubject(db, window, zone),
+        topics: await topTopics(db, window, zone, CHART_TOPICS),
+      };
+    });
+  }
+
+  /** School admin: one class in detail. */
+  async schoolClassUsage(
+    tenant: TenantContext,
+    actor: TeachersActor,
+    classId: string,
+    range: UsageRange = 'contract',
+  ): Promise<SchoolClassUsageView> {
+    requireSchoolAdmin(actor);
+    const zone = tenant.timezone;
+    const { window } = await this.windowFor(tenant, range);
+
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [cls] = await db
+        .select({ gradeName: classes.gradeName, section: classes.section })
+        .from(classes)
+        .where(eq(classes.id, classId))
+        .limit(1);
+      if (!cls) throw new NotFoundError('Class not found');
+      const filters = { questions: eq(aiDoubtLogs.classId, classId), credits: eq(aiUsageEvents.classId, classId) };
+      const [roll] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(students)
+        .where(and(eq(students.classId, classId), eq(students.status, 'active')));
+      const [asking] = await db
+        .select({ n: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int` })
+        .from(aiDoubtLogs)
+        .where(and(filters.questions, inWindow(aiDoubtLogs.createdAt, window, zone)));
+      const trend = await usageTrend(db, window, zone, filters);
+      return {
+        classId,
+        className: `${cls.gradeName}-${cls.section}`,
+        window,
+        totals: {
+          questions: trend.reduce((sum, p) => sum + p.questions, 0),
+          credits: trend.reduce((sum, p) => sum + p.credits, 0),
+          askingStudents: asking?.n ?? 0,
+          students: roll?.n ?? 0,
+        },
+        trend,
+        subjects: await usageBySubject(db, window, zone, filters),
+        topics: await topTopics(db, window, zone, CHART_TOPICS, filters.questions),
       };
     });
   }
@@ -212,33 +305,36 @@ export class AiUsageService {
 
   /**
    * Subject teacher (their own classes for this subject) or school admin (every class for this subject).
-   * Shows questions and top topics per student. Credits and costs are not shown here.
+   * Shows questions and topics. Credits are not included.
    */
-  async teacherSubjectStudents(
+  async teacherSubjectUsage(
     tenant: TenantContext,
     actor: TeachersActor,
     subjectId: string,
-  ): Promise<{ subjectName: string; since: string; students: TeacherStudentUsageRow[] }> {
-    const now = this.now();
-    const since = windowStart(await this.store.getPlan(tenant.id), now);
-    const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+    options: { range?: UsageRange; classId?: string } = {},
+  ): Promise<TeacherSubjectUsageView> {
+    const zone = tenant.timezone;
+    const { window } = await this.windowFor(tenant, options.range ?? 'contract');
 
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [subject] = await db.select({ name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1);
-      if (!subject) throw new NotFoundError('Subject not found');
-
-      const assignments = await db
-        .select({ classId: subjectTeacherAssignments.classId })
-        .from(subjectTeacherAssignments)
-        .innerJoin(staffProfiles, eq(subjectTeacherAssignments.staffId, staffProfiles.id))
-        .where(
-          and(
-            eq(subjectTeacherAssignments.subjectId, subjectId),
-            isAdmin ? undefined : eq(staffProfiles.authUserId, actor.userId),
-          ),
-        );
-      const classIds = [...new Set(assignments.map((a) => a.classId))];
-      if (classIds.length === 0) return { subjectName: subject.name, since, students: [] };
+      const subjectName = await loadSubjectName(db, subjectId);
+      const taught = await taughtClasses(db, actor, subjectId);
+      if (options.classId && !taught.some((c) => c.classId === options.classId)) {
+        throw new ForbiddenError('You do not teach this subject in that class');
+      }
+      const shown = options.classId ? taught.filter((c) => c.classId === options.classId) : taught;
+      const classIds = shown.map((c) => c.classId);
+      if (classIds.length === 0) {
+        return {
+          subjectName,
+          window,
+          classes: [],
+          totals: { questions: 0, askingStudents: 0, students: 0 },
+          trend: bucketsIn(window).map((date) => ({ date, questions: 0 })),
+          topics: [],
+          students: [],
+        };
+      }
 
       const studentRows = await db
         .select({
@@ -250,25 +346,17 @@ export class AiUsageService {
         .from(students)
         .where(and(inArray(students.classId, classIds), eq(students.status, 'active')))
         .orderBy(asc(students.fullName));
-      const studentIds = studentRows.map((s) => s.id);
-
-      const classNameRows = await db
-        .select({ id: classes.id, gradeName: classes.gradeName, section: classes.section })
-        .from(classes)
-        .where(inArray(classes.id, classIds));
       const classControlRows = await db
         .select({ classId: aiClassControls.classId, enabled: aiClassControls.aiEnabled })
         .from(aiClassControls)
         .where(inArray(aiClassControls.classId, classIds));
-      const studentControlRows =
-        studentIds.length === 0
-          ? []
-          : await db
-              .select({ studentId: aiStudentControls.studentId, enabled: aiStudentControls.aiEnabled })
-              .from(aiStudentControls)
-              .where(
-                and(eq(aiStudentControls.subjectId, subjectId), inArray(aiStudentControls.studentId, studentIds)),
-              );
+      const studentControlRows = await db
+        .select({ studentId: aiStudentControls.studentId, enabled: aiStudentControls.aiEnabled })
+        .from(aiStudentControls)
+        .where(eq(aiStudentControls.subjectId, subjectId));
+
+      const taughtHere = and(eq(aiDoubtLogs.subjectId, subjectId), inArray(aiDoubtLogs.classId, classIds));
+      const asked = and(taughtHere, inWindow(aiDoubtLogs.createdAt, window, zone));
       const questionRows = await db
         .select({
           studentId: aiDoubtLogs.studentId,
@@ -276,45 +364,31 @@ export class AiUsageService {
           lastAskedAt: sql<Date | null>`max(${aiDoubtLogs.createdAt})`,
         })
         .from(aiDoubtLogs)
-        .where(
-          and(
-            eq(aiDoubtLogs.subjectId, subjectId),
-            inArray(aiDoubtLogs.classId, classIds),
-            gte(aiDoubtLogs.createdAt, sql`${since}::date`),
-          ),
-        )
+        .where(asked)
         .groupBy(aiDoubtLogs.studentId);
       const topicRows = await db
-        .select({
-          studentId: aiDoubtLogs.studentId,
-          chapter: aiDoubtLogs.chapter,
-          count: sql<number>`count(*)::int`,
-        })
+        .select({ key: aiDoubtLogs.studentId, topic: aiDoubtLogs.chapter, count: sql<number>`count(*)::int` })
         .from(aiDoubtLogs)
-        .where(
-          and(
-            eq(aiDoubtLogs.subjectId, subjectId),
-            inArray(aiDoubtLogs.classId, classIds),
-            gte(aiDoubtLogs.createdAt, sql`${since}::date`),
-          ),
-        )
+        .where(asked)
         .groupBy(aiDoubtLogs.studentId, aiDoubtLogs.chapter);
 
-      const classNames = new Map(classNameRows.map((c) => [c.id, `${c.gradeName}-${c.section}`]));
+      const classNames = new Map(shown.map((c) => [c.classId, c.className]));
       const classEnabled = new Map(classControlRows.map((c) => [c.classId, c.enabled]));
       const studentEnabled = new Map(studentControlRows.map((c) => [c.studentId, c.enabled]));
       const questionsByStudent = new Map(questionRows.map((r) => [r.studentId, r]));
-      const topicsByStudent = new Map<string, Map<string, number>>();
-      for (const row of topicRows) {
-        if (!row.studentId || !row.chapter) continue;
-        const topics = topicsByStudent.get(row.studentId) ?? new Map<string, number>();
-        topics.set(row.chapter, row.count);
-        topicsByStudent.set(row.studentId, topics);
-      }
+      const topicsByStudent = topicsByKey(topicRows);
 
       return {
-        subjectName: subject.name,
-        since,
+        subjectName,
+        window,
+        classes: taught,
+        totals: {
+          questions: questionRows.reduce((sum, r) => sum + r.questions, 0),
+          askingStudents: questionRows.length,
+          students: studentRows.length,
+        },
+        trend: await questionsByBucket(db, window, zone, taughtHere),
+        topics: await topTopics(db, window, zone, CHART_TOPICS, taughtHere),
         students: studentRows.map((s) => {
           const q = questionsByStudent.get(s.id);
           return {
@@ -324,7 +398,7 @@ export class AiUsageService {
             className: classNames.get(s.classId ?? '') ?? 'Unassigned',
             questions: q?.questions ?? 0,
             lastAskedAt: q?.lastAskedAt ? new Date(q.lastAskedAt).toISOString() : null,
-            topTopics: topN(topicsByStudent.get(s.id) ?? new Map(), TOP_TOPICS),
+            topTopics: topN(topicsByStudent.get(s.id) ?? new Map(), ROW_TOPICS),
             studentAiEnabled: studentEnabled.get(s.id) ?? true,
             classAiEnabled: classEnabled.get(s.classId ?? '') ?? true,
           };
@@ -333,60 +407,96 @@ export class AiUsageService {
     });
   }
 
-  /** Platform owner: rates, and every school with its plan, cost to date and margin. */
-  async ownerOverview(): Promise<{ rates: ModelRate[]; schools: OwnerSchoolRow[] }> {
-    const now = this.now();
-    const today = localDate(now, SCHOOL_TIMEZONE);
-    const [rates, schools] = await Promise.all([this.store.listRates(), this.store.listSchools()]);
-    const rows = await Promise.all(
-      schools.map(async (school): Promise<OwnerSchoolRow> => {
-        const plan = school.plan;
-        let costToDateInr = 0;
-        let requestsToDate = 0;
-        if (plan) {
-          const daily = await this.store.dailyUsage(school.tenantId, plan.contractStart, today);
-          costToDateInr = daily.reduce((sum, r) => sum + r.costInr, 0);
-          requestsToDate = daily.reduce((sum, r) => sum + r.requests, 0);
-        }
-        const price = plan ? splitPrice(plan.priceAmountInr, plan.taxPercent, plan.priceIncludesTax) : null;
-        return {
-          tenantId: school.tenantId,
-          slug: school.slug,
-          name: school.name,
-          status: school.status,
-          plan:
-            plan && price
-              ? {
-                  ...planView(plan, now),
-                  priceAmountInr: plan.priceAmountInr,
-                  taxPercent: plan.taxPercent,
-                  priceIncludesTax: plan.priceIncludesTax,
-                  netInr: price.netInr,
-                  taxInr: price.taxInr,
-                  totalInr: price.totalInr,
-                }
-              : null,
-          costToDateInr: Math.round(costToDateInr * 100) / 100,
-          requestsToDate,
-          marginToDateInr: price ? Math.round((price.netInr - costToDateInr) * 100) / 100 : null,
-        };
-      }),
-    );
-    return { rates, schools: rows };
-  }
+  /** One student's questions in a subject the teacher teaches them. */
+  async teacherStudentUsage(
+    tenant: TenantContext,
+    actor: TeachersActor,
+    subjectId: string,
+    studentId: string,
+    range: UsageRange = 'contract',
+  ): Promise<TeacherStudentUsageView> {
+    const zone = tenant.timezone;
+    const { window } = await this.windowFor(tenant, range);
 
-  async saveRate(model: string, rate: Omit<ModelRate, 'model'>, actorAuthUserId: string): Promise<ModelRate[]> {
-    await this.store.saveRate({ model, ...rate }, actorAuthUserId);
-    return this.store.listRates();
-  }
+    return withTenantDb(tenant.schemaName, async (db) => {
+      await loadSubjectName(db, subjectId);
+      const [student] = await db
+        .select({ fullName: students.fullName, classId: students.classId })
+        .from(students)
+        .where(eq(students.id, studentId))
+        .limit(1);
+      if (!student) throw new NotFoundError('Student not found');
+      const cls = (await taughtClasses(db, actor, subjectId)).find((c) => c.classId === student.classId);
+      if (!cls) throw new ForbiddenError('You can only see students in subjects you teach');
 
-  async savePlan(tenantId: string, input: PlanInput, actorAuthUserId: string): Promise<SchoolPlan> {
-    const schools = await this.store.listSchools();
-    if (!schools.some((s) => s.tenantId === tenantId)) throw new NotFoundError('School not found');
-    return this.store.savePlan(tenantId, input, actorAuthUserId);
+      const theirs = and(
+        eq(aiDoubtLogs.subjectId, subjectId),
+        eq(aiDoubtLogs.studentId, studentId),
+        eq(aiDoubtLogs.classId, cls.classId),
+      );
+      const trend = await questionsByBucket(db, window, zone, theirs);
+      return {
+        studentId,
+        fullName: student.fullName,
+        className: cls.className,
+        window,
+        questions: trend.reduce((sum, p) => sum + p.questions, 0),
+        trend,
+        topics: await topTopics(db, window, zone, CHART_TOPICS, theirs),
+      };
+    });
   }
+}
 
-  async schoolDaily(tenantId: string, from: string, to: string) {
-    return this.store.dailyUsage(tenantId, from, to);
+async function usageTrend(
+  db: TenantDb,
+  window: UsageWindow,
+  timeZone: string,
+  filters: { questions?: SQL; credits?: SQL } = {},
+): Promise<TrendPoint[]> {
+  const questions = await questionsByBucket(db, window, timeZone, filters.questions);
+  const credits = await creditsByBucket(db, window, timeZone, filters.credits);
+  return questions.map((point) => ({ ...point, credits: credits.get(point.date) ?? 0 }));
+}
+
+async function loadSubjectName(db: TenantDb, subjectId: string): Promise<string> {
+  const [subject] = await db.select({ name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1);
+  if (!subject) throw new NotFoundError('Subject not found');
+  return subject.name;
+}
+
+/** The classes this teacher teaches the subject in. The school admin gets every class that takes it. */
+async function taughtClasses(
+  db: TenantDb,
+  actor: TeachersActor,
+  subjectId: string,
+): Promise<Array<{ classId: string; className: string }>> {
+  const isAdmin = actor.effectiveRoles.includes('SCHOOL_ADMIN');
+  const rows = await db
+    .selectDistinct({ classId: classes.id, gradeName: classes.gradeName, section: classes.section })
+    .from(subjectTeacherAssignments)
+    .innerJoin(classes, eq(subjectTeacherAssignments.classId, classes.id))
+    .innerJoin(staffProfiles, eq(subjectTeacherAssignments.staffId, staffProfiles.id))
+    .where(
+      and(
+        eq(subjectTeacherAssignments.subjectId, subjectId),
+        isAdmin ? undefined : eq(staffProfiles.authUserId, actor.userId),
+      ),
+    )
+    .orderBy(asc(classes.gradeName), asc(classes.section));
+  return rows.map((r) => ({ classId: r.classId, className: `${r.gradeName}-${r.section}` }));
+}
+
+/** Topic counts grouped by class or student. Rows without one are skipped. */
+function topicsByKey(
+  rows: Array<{ key: string | null; topic: string; count: number }>,
+): Map<string, Map<string, number>> {
+  const grouped = new Map<string, Map<string, number>>();
+  for (const row of rows) {
+    if (!row.key) continue;
+    const topics = grouped.get(row.key) ?? new Map<string, number>();
+    topics.set(row.topic, row.count);
+    grouped.set(row.key, topics);
   }
+  return grouped;
 }

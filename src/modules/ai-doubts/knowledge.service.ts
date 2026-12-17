@@ -160,7 +160,7 @@ export class PgKnowledgeService implements KnowledgeService {
   }
 
   async extractPdfText(tenant: TenantContext, actor: TeachersActor, pdfBase64: string): Promise<string> {
-    const runtime = await this.ai.getRuntime();
+    const runtime = await this.ai.getRuntime(tenant.id);
     return this.meter.run({
       tenant,
       feature: 'pdf',
@@ -183,7 +183,7 @@ export class PgKnowledgeService implements KnowledgeService {
       return row;
     });
 
-    const runtime = await this.ai.getRuntime();
+    const runtime = await this.ai.getRuntime(tenant.id);
     const pieces = chunkText(doc.bodyText);
     if (pieces.length === 0) throw new BadRequestError('Nothing to index in this document');
     const vectors = await this.meter.run({

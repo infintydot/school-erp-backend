@@ -168,6 +168,24 @@ export const aiSettings = saasCore.table('ai_settings', {
 });
 
 /**
+ * AI settings for one school, managed by the platform owner. No row means AI is on and the school uses
+ * the platform's default key. The key is stored encrypted, like the one in `ai_settings`.
+ */
+export const schoolAiSettings = saasCore.table('school_ai_settings', {
+  tenantId: uuid('tenant_id')
+    .primaryKey()
+    .references(() => tenants.id, { onDelete: 'cascade' }),
+  enabled: boolean('enabled').notNull().default(true),
+  apiKeyEncrypted: text('api_key_encrypted'),
+  apiKeyHint: text('api_key_hint'),
+  lastCheckOk: boolean('last_check_ok'),
+  lastCheckMessage: text('last_check_message'),
+  lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+  updatedByAuthUserId: text('updated_by_auth_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
  * AI credit rates per Gemini model. Credits are what a school's allowance is measured in, so
  * changing a Google price changes margin, not the credits a school has used.
  * Prices are INR per million tokens. Cost is stored on each usage event at the time it happens.

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { USAGE_RANGES } from './ai-usage.rules.js';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use the date format YYYY-MM-DD');
 
@@ -39,4 +40,7 @@ export const planSchema = z
     path: ['contractEnd'],
   });
 
-export const dailyRangeSchema = z.object({ from: isoDate, to: isoDate });
+export const rangeQuerySchema = z.object({ range: z.enum(USAGE_RANGES).default('30d') });
+export const teacherUsageQuerySchema = rangeQuerySchema.extend({
+  classId: z.string().uuid('Invalid class').optional(),
+});

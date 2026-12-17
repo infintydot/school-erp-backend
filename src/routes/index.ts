@@ -1,4 +1,5 @@
 import { createAiUsageAdminRoutes, createSchoolAiRoutes, createTeacherAiRoutes } from '../modules/ai-usage/ai-usage.routes.js';
+import type { AiOwnerService } from '../modules/ai-usage/ai-usage.owner.js';
 import type { AiUsageService } from '../modules/ai-usage/ai-usage.service.js';
 import { Hono } from 'hono';
 import type { TenantRepository } from '../db/tenant/tenant-lookup.js';
@@ -62,6 +63,7 @@ export interface ApiV1Deps {
   knowledgeService: KnowledgeService;
   doubtChatService: DoubtChatService;
   aiUsageService: AiUsageService;
+  aiOwnerService: AiOwnerService;
   paymentWebhookSecret: string;
   baseDomain: string;
 }
@@ -75,7 +77,7 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   // Tier 1: Master SaaS Control Panel (Super Admin only — no tenant resolution needed)
   api.route('/super-admin', createSuperAdminRoutes(deps.superAdminService));
   api.route('/super-admin/ai', createAiSettingsRoutes(deps.aiSettingsService));
-  api.route('/super-admin/ai/usage', createAiUsageAdminRoutes(deps.aiUsageService));
+  api.route('/super-admin/ai/usage', createAiUsageAdminRoutes(deps.aiOwnerService));
 
   const tenantResolver = createTenantResolver({
     repository: deps.tenantRepository,

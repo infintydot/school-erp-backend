@@ -1,7 +1,7 @@
-import { and, asc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, lte, or, sql } from 'drizzle-orm';
 import { getSaasDb } from '../../db/client.js';
 import { aiModelRates, aiUsageDaily, schoolAiPlans, tenants } from '../../db/schemas/saas.schema.js';
-import type { ModelRate, ReserveFailure } from './ai-usage.rules.js';
+import { planBlocker, type ModelRate, type ReserveFailure } from './ai-usage.rules.js';
 
 export interface SchoolPlan {
   tenantId: string;
@@ -48,6 +48,12 @@ export interface DailyUsageRow {
   costInr: number;
 }
 
+export interface UsageSums {
+  requests: number;
+  credits: number;
+  costInr: number;
+}
+
 export interface SchoolSummaryRow {
   tenantId: string;
   slug: string;
@@ -72,14 +78,15 @@ export interface AiUsageStore {
   adjustCredits(tenantId: string, delta: number): Promise<void>;
   addDailyUsage(delta: DailyUsageDelta): Promise<void>;
   dailyUsage(tenantId: string, from: string, to: string): Promise<DailyUsageRow[]>;
+  /** One row per school and day, for every school. */
+  dailyUsageAllSchools(from: string, to: string): Promise<Array<UsageSums & { tenantId: string; usageDate: string }>>;
+  /** Totals per school since its contract started, or since the beginning when it has no plan. */
+  contractUsageAllSchools(): Promise<Map<string, UsageSums>>;
 }
 
 function classifyReserveFailure(plan: SchoolPlan | null, today: string): ReserveFailure {
-  if (!plan) return 'no_plan';
-  if (plan.status !== 'active') return 'suspended';
-  if (today < plan.contractStart) return 'not_started';
-  if (today > plan.contractEnd) return 'expired';
-  return 'exhausted';
+  // A plan that looks fine here still refused the reservation, so the remaining credits were too few.
+  return planBlocker(plan, today) ?? 'exhausted';
 }
 
 function toPlan(row: typeof schoolAiPlans.$inferSelect): SchoolPlan {
@@ -106,6 +113,17 @@ function toRate(row: typeof aiModelRates.$inferSelect): ModelRate {
     pricePerMillionInputInr: Number(row.pricePerMillionInputInr),
     pricePerMillionOutputInr: Number(row.pricePerMillionOutputInr),
   };
+}
+
+const usageSums = {
+  requests: sql<string>`sum(${aiUsageDaily.requests})`,
+  credits: sql<string>`sum(${aiUsageDaily.credits})`,
+  costInr: sql<string>`sum(${aiUsageDaily.costInr})`,
+};
+
+/** Postgres returns sums as text, so they are converted here. */
+function toSums(row: { requests: string; credits: string; costInr: string }): UsageSums {
+  return { requests: Number(row.requests), credits: Number(row.credits), costInr: Number(row.costInr) };
 }
 
 export class PgAiUsageStore implements AiUsageStore {
@@ -151,11 +169,18 @@ export class PgAiUsageStore implements AiUsageStore {
       updatedByAuthUserId: actorAuthUserId,
       updatedAt: new Date(),
     };
-    // The credits counter is kept on a plan change, so the school's usage so far is not lost.
+    // The same contract keeps its counter. A new start date is a new contract, so only usage from that date counts.
+    const creditsUsed = sql`CASE
+      WHEN ${schoolAiPlans.contractStart} = excluded.contract_start THEN ${schoolAiPlans.creditsUsed}
+      ELSE (
+        SELECT coalesce(sum(${aiUsageDaily.credits}), 0)::int FROM ${aiUsageDaily}
+        WHERE ${aiUsageDaily.tenantId} = excluded.tenant_id AND ${aiUsageDaily.usageDate} >= excluded.contract_start
+      )
+    END`;
     const [row] = await getSaasDb()
       .insert(schoolAiPlans)
       .values(values)
-      .onConflictDoUpdate({ target: schoolAiPlans.tenantId, set: values })
+      .onConflictDoUpdate({ target: schoolAiPlans.tenantId, set: { ...values, creditsUsed } })
       .returning();
     return toPlan(row!);
   }
@@ -233,6 +258,25 @@ export class PgAiUsageStore implements AiUsageStore {
       costInr: Number(r.costInr),
     }));
   }
+
+  async dailyUsageAllSchools(from: string, to: string) {
+    const rows = await getSaasDb()
+      .select({ tenantId: aiUsageDaily.tenantId, usageDate: aiUsageDaily.usageDate, ...usageSums })
+      .from(aiUsageDaily)
+      .where(and(gte(aiUsageDaily.usageDate, from), lte(aiUsageDaily.usageDate, to)))
+      .groupBy(aiUsageDaily.tenantId, aiUsageDaily.usageDate);
+    return rows.map((r) => ({ tenantId: r.tenantId, usageDate: r.usageDate, ...toSums(r) }));
+  }
+
+  async contractUsageAllSchools() {
+    const rows = await getSaasDb()
+      .select({ tenantId: aiUsageDaily.tenantId, ...usageSums })
+      .from(aiUsageDaily)
+      .leftJoin(schoolAiPlans, eq(schoolAiPlans.tenantId, aiUsageDaily.tenantId))
+      .where(or(isNull(schoolAiPlans.contractStart), gte(aiUsageDaily.usageDate, schoolAiPlans.contractStart)))
+      .groupBy(aiUsageDaily.tenantId);
+    return new Map(rows.map((r) => [r.tenantId, toSums(r)]));
+  }
 }
 
 /** In-memory store with the same rules, used by the tests. */
@@ -259,7 +303,12 @@ export class MemoryAiUsageStore implements AiUsageStore {
     const plan: SchoolPlan = {
       tenantId,
       ...input,
-      creditsUsed: previous?.creditsUsed ?? 0,
+      creditsUsed:
+        previous?.contractStart === input.contractStart
+          ? previous.creditsUsed
+          : this.daily
+              .filter((r) => r.tenantId === tenantId && r.usageDate >= input.contractStart)
+              .reduce((sum, r) => sum + r.credits, 0),
       updatedAt: new Date().toISOString(),
     };
     this.plans.set(tenantId, plan);
@@ -318,5 +367,29 @@ export class MemoryAiUsageStore implements AiUsageStore {
     return this.daily
       .filter((r) => r.tenantId === tenantId && r.usageDate >= from && r.usageDate <= to)
       .map(({ tenantId: _ignored, ...row }) => row);
+  }
+  async dailyUsageAllSchools(from: string, to: string) {
+    const rows = new Map<string, UsageSums & { tenantId: string; usageDate: string }>();
+    for (const r of this.daily.filter((row) => row.usageDate >= from && row.usageDate <= to)) {
+      const key = `${r.tenantId} ${r.usageDate}`;
+      const sums = rows.get(key) ?? { tenantId: r.tenantId, usageDate: r.usageDate, requests: 0, credits: 0, costInr: 0 };
+      sums.requests += r.requests;
+      sums.credits += r.credits;
+      sums.costInr += r.costInr;
+      rows.set(key, sums);
+    }
+    return [...rows.values()];
+  }
+  async contractUsageAllSchools() {
+    const totals = new Map<string, UsageSums>();
+    for (const r of this.daily) {
+      if (r.usageDate < (this.plans.get(r.tenantId)?.contractStart ?? '')) continue;
+      const sums = totals.get(r.tenantId) ?? { requests: 0, credits: 0, costInr: 0 };
+      sums.requests += r.requests;
+      sums.credits += r.credits;
+      sums.costInr += r.costInr;
+      totals.set(r.tenantId, sums);
+    }
+    return totals;
   }
 }

@@ -36,6 +36,13 @@
       "when": 1797498307455,
       "tag": "0004_ai_usage_credits",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797503267796,
+      "tag": "0005_school_ai_settings",
+      "breakpoints": true
     }
   ]
 }

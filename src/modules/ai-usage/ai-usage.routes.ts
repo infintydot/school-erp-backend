@@ -2,17 +2,21 @@ import { Hono, type Context } from 'hono';
 import { okResponse } from '../../lib/dto.js';
 import { requirePermission, requireRoles, requireSuperAdmin, requireTenantSession } from '../../middleware/auth.js';
 import type { AppEnv } from '../../types/hono.js';
+import { PgGlobalAuditLogger, type AuditLogger } from '../super-admin/audit.service.js';
+import { extractActorMeta } from '../super-admin/super-admin.routes.js';
 import type { TeachersActor } from '../teachers/teaching-access.js';
+import type { AiOwnerService } from './ai-usage.owner.js';
 import {
   aiSwitchSchema,
   classParamSchema,
-  dailyRangeSchema,
   modelParamSchema,
   planSchema,
+  rangeQuerySchema,
   rateSchema,
   schoolParamSchema,
   studentParamSchema,
   subjectParamSchema,
+  teacherUsageQuerySchema,
 } from './ai-usage.schemas.js';
 import type { AiUsageService } from './ai-usage.service.js';
 import type { PlanInput } from './ai-usage.store.js';
@@ -26,32 +30,52 @@ function actorOf(c: Context<AppEnv>): TeachersActor {
   };
 }
 
-/** Platform owner: `/api/v1/super-admin/ai/usage/*` */
-export function createAiUsageAdminRoutes(service: AiUsageService): Hono<AppEnv> {
+/** Platform owner: `/api/v1/super-admin/ai/usage/*`. Plan and price changes are written to the audit log. */
+export function createAiUsageAdminRoutes(
+  service: AiOwnerService,
+  audit: AuditLogger = new PgGlobalAuditLogger(),
+): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.use('*', requireSuperAdmin());
 
-  routes.get('/overview', async (c) => c.json(okResponse(await service.ownerOverview()), 200));
+  routes.get('/overview', async (c) => {
+    const { range } = rangeQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.overview(range)), 200);
+  });
+
+  routes.get('/schools/:tenantId', async (c) => {
+    const { tenantId } = schoolParamSchema.parse(c.req.param());
+    const { range } = rangeQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.school(tenantId, range)), 200);
+  });
 
   routes.put('/rates/:model', async (c) => {
     const { model } = modelParamSchema.parse(c.req.param());
     const body = rateSchema.parse(await c.req.json());
     const rates = await service.saveRate(model, body, c.get('authUser')!.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      action: 'AI_RATE_UPDATED',
+      resource: `ai-rates/${model}`,
+      statusCode: 200,
+      metadata: body,
+    });
     return c.json(okResponse(rates), 200);
   });
 
   routes.put('/schools/:tenantId/plan', async (c) => {
     const { tenantId } = schoolParamSchema.parse(c.req.param());
-    const body = planSchema.parse(await c.req.json());
-    const plan: PlanInput = body;
+    const plan: PlanInput = planSchema.parse(await c.req.json());
     const saved = await service.savePlan(tenantId, plan, c.get('authUser')!.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      tenantId,
+      action: 'AI_PLAN_UPDATED',
+      resource: `ai-plans/${tenantId}`,
+      statusCode: 200,
+      metadata: { ...plan },
+    });
     return c.json(okResponse(saved), 200);
-  });
-
-  routes.get('/schools/:tenantId/daily', async (c) => {
-    const { tenantId } = schoolParamSchema.parse(c.req.param());
-    const range = dailyRangeSchema.parse(c.req.query());
-    return c.json(okResponse(await service.schoolDaily(tenantId, range.from, range.to)), 200);
   });
 
   return routes;
@@ -64,7 +88,15 @@ export function createSchoolAiRoutes(service: AiUsageService): Hono<AppEnv> {
 
   routes.get('/usage', requirePermission('ai_usage:read'), async (c) => {
     const tenant = c.get('tenant')!;
-    return c.json(okResponse(await service.schoolUsage(tenant, actorOf(c))), 200);
+    const { range } = rangeQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.schoolUsage(tenant, actorOf(c), range)), 200);
+  });
+
+  routes.get('/classes/:classId', requirePermission('ai_usage:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const { classId } = classParamSchema.parse(c.req.param());
+    const { range } = rangeQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.schoolClassUsage(tenant, actorOf(c), classId, range)), 200);
   });
 
   routes.put('/classes/:classId', requirePermission('ai_controls:manage'), async (c) => {
@@ -88,10 +120,18 @@ export function createTeacherAiRoutes(service: AiUsageService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.use('*', requireTenantSession());
 
-  routes.get('/subjects/:subjectId/students', requirePermission('ai_usage:read'), async (c) => {
+  routes.get('/subjects/:subjectId', requirePermission('ai_usage:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const { subjectId } = subjectParamSchema.parse(c.req.param());
-    return c.json(okResponse(await service.teacherSubjectStudents(tenant, actorOf(c), subjectId)), 200);
+    const options = teacherUsageQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.teacherSubjectUsage(tenant, actorOf(c), subjectId, options)), 200);
+  });
+
+  routes.get('/subjects/:subjectId/students/:studentId', requirePermission('ai_usage:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const { subjectId, studentId } = studentParamSchema.parse(c.req.param());
+    const { range } = rangeQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.teacherStudentUsage(tenant, actorOf(c), subjectId, studentId, range)), 200);
   });
 
   routes.put('/subjects/:subjectId/students/:studentId', requirePermission('ai_controls:manage'), async (c) => {
