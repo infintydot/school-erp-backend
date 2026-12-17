@@ -14,6 +14,8 @@ import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors
 import type { TeachersActor } from '../teachers/teaching-access.js';
 import { ALERT_STUDENT_THRESHOLD, ALERT_WINDOW_DAYS, KNOWLEDGE_DOC_TYPES, type KnowledgeDocType } from './doubt-rules.js';
 import { chunkText } from './knowledge-retrieval.js';
+import { estimateTokens } from './ai-provider.js';
+import type { AiUsageMeter } from '../ai-usage/ai-usage.meter.js';
 import type { AiSettingsService } from './ai-settings.service.js';
 
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
@@ -59,7 +61,7 @@ export interface KnowledgeService {
     actor: TeachersActor,
     input: CreateKnowledgeDocumentInput,
   ): Promise<KnowledgeDocumentView>;
-  extractPdfText(pdfBase64: string): Promise<string>;
+  extractPdfText(tenant: TenantContext, actor: TeachersActor, pdfBase64: string): Promise<string>;
   publishDocument(tenant: TenantContext, actor: TeachersActor, documentId: string): Promise<KnowledgeDocumentView>;
   archiveDocument(tenant: TenantContext, actor: TeachersActor, documentId: string): Promise<KnowledgeDocumentView>;
   getInsights(tenant: TenantContext, actor: TeachersActor, subjectId: string): Promise<SubjectInsights>;
@@ -109,7 +111,10 @@ async function loadDocument(db: TenantDb, documentId: string): Promise<DocumentR
 }
 
 export class PgKnowledgeService implements KnowledgeService {
-  constructor(private readonly ai: AiSettingsService) {}
+  constructor(
+    private readonly ai: AiSettingsService,
+    private readonly meter: AiUsageMeter,
+  ) {}
 
   async listDocuments(tenant: TenantContext, actor: TeachersActor, subjectId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
@@ -154,9 +159,20 @@ export class PgKnowledgeService implements KnowledgeService {
     });
   }
 
-  async extractPdfText(pdfBase64: string): Promise<string> {
-    const runtime = await this.ai.getRuntime();
-    return runtime.provider.extractPdfText({ model: runtime.chatModel, pdfBase64 });
+  async extractPdfText(tenant: TenantContext, actor: TeachersActor, pdfBase64: string): Promise<string> {
+    const runtime = await this.ai.getRuntime(tenant.id);
+    return this.meter.run({
+      tenant,
+      feature: 'pdf',
+      model: runtime.chatModel,
+      attribution: { actorAuthUserId: actor.userId },
+      estimatedInputTokens: Math.ceil(pdfBase64.length / 4),
+      maxOutputTokens: 8192,
+      call: async () => {
+        const result = await runtime.provider.extractPdfText({ model: runtime.chatModel, pdfBase64 });
+        return { value: result.text, usage: result.usage };
+      },
+    });
   }
 
   async publishDocument(tenant: TenantContext, actor: TeachersActor, documentId: string) {
@@ -167,14 +183,25 @@ export class PgKnowledgeService implements KnowledgeService {
       return row;
     });
 
-    const runtime = await this.ai.getRuntime();
+    const runtime = await this.ai.getRuntime(tenant.id);
     const pieces = chunkText(doc.bodyText);
     if (pieces.length === 0) throw new BadRequestError('Nothing to index in this document');
-    const vectors = await runtime.provider.embedTexts({
+    const vectors = await this.meter.run({
+      tenant,
+      feature: 'embed',
       model: runtime.embeddingModel,
-      texts: pieces,
-      taskType: 'RETRIEVAL_DOCUMENT',
-      dimensions: runtime.embeddingDimensions,
+      attribution: { subjectId: doc.subjectId, classId: doc.classId, actorAuthUserId: actor.userId },
+      estimatedInputTokens: pieces.reduce((sum, piece) => sum + estimateTokens(piece), 0),
+      maxOutputTokens: 0,
+      call: async () => {
+        const result = await runtime.provider.embedTexts({
+          model: runtime.embeddingModel,
+          texts: pieces,
+          taskType: 'RETRIEVAL_DOCUMENT',
+          dimensions: runtime.embeddingDimensions,
+        });
+        return { value: result.vectors, usage: result.usage };
+      },
     });
 
     return withTenantDb(tenant.schemaName, async (db) => {

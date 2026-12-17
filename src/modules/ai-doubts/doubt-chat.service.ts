@@ -15,7 +15,11 @@ import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
 import { withTenantDb, type TenantDb } from '../../db/tenant/tenant-db.js';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import { buildGoalsView } from '../goals/goals.service.js';
+import { assertStudentAiAllowed } from '../ai-usage/ai-controls.js';
+import type { AiUsageMeter } from '../ai-usage/ai-usage.meter.js';
 import type { AiSettingsService } from './ai-settings.service.js';
+import { AiProviderError, estimateTokens } from './ai-provider.js';
+import { logger } from '../../lib/logger.js';
 import {
   buildSystemInstruction,
   doubtBandFor,
@@ -157,7 +161,10 @@ function toChatSources(sources: RankedSource[]): ChatSource[] {
 }
 
 export class PgDoubtChatService implements DoubtChatService {
-  constructor(private readonly ai: AiSettingsService) {}
+  constructor(
+    private readonly ai: AiSettingsService,
+    private readonly meter: AiUsageMeter,
+  ) {}
 
   async getHistory(tenant: TenantContext, studentAuthUserId: string, subjectId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
@@ -178,7 +185,27 @@ export class PgDoubtChatService implements DoubtChatService {
     });
   }
 
+  /**
+   * Students never see the provider's wording, which can name the platform's key or quota. The full error
+   * is logged for the platform owner instead.
+   */
   async ask(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    input: { subjectId: string; question: string; chapter?: string | null },
+  ): Promise<AskResult> {
+    try {
+      return await this.askInner(tenant, studentAuthUserId, input);
+    } catch (error) {
+      if (error instanceof AiProviderError) {
+        logger.warn({ err: error, tenantId: tenant.id }, 'AI provider failed while answering a student doubt');
+        throw new AiProviderError('The AI helper could not answer right now. Please try again in a few minutes.');
+      }
+      throw error;
+    }
+  }
+
+  private async askInner(
     tenant: TenantContext,
     studentAuthUserId: string,
     input: { subjectId: string; question: string; chapter?: string | null },
@@ -226,7 +253,7 @@ export class PgDoubtChatService implements DoubtChatService {
       });
     }
 
-    const runtime = await this.ai.getRuntime();
+    const runtime = await this.ai.getRuntime(tenant.id);
 
     // 1. Context: student, subject, band from the marks engine, and recent history.
     const context = await withTenantDb(tenant.schemaName, async (db) => {
@@ -234,6 +261,7 @@ export class PgDoubtChatService implements DoubtChatService {
       const goals = await buildGoalsView(db, { id: ctx.id, classId: ctx.classId });
       const subjectGoal = goals.subjects.find((s) => s.subjectId === input.subjectId);
       const band = doubtBandFor(subjectGoal?.analysis.recentAveragePercentage ?? null);
+      await assertStudentAiAllowed(db, { studentId: ctx.id, classId: ctx.classId, subjectId: input.subjectId });
       const sessionId = await getOrCreateSession(db, ctx.id, input.subjectId);
       const recent = await db
         .select({ role: aiChatMessages.role, content: aiChatMessages.content })
@@ -245,12 +273,29 @@ export class PgDoubtChatService implements DoubtChatService {
     });
 
     // 2. Retrieval: embed the question, then search this class's published notes for the subject.
-    const [queryVector] = await runtime.provider.embedTexts({
+    const queryVectors = await this.meter.run({
+      tenant,
+      feature: 'chat',
       model: runtime.embeddingModel,
-      texts: [question],
-      taskType: 'RETRIEVAL_QUERY',
-      dimensions: runtime.embeddingDimensions,
+      attribution: {
+        studentId: context.ctx.id,
+        classId: context.ctx.classId,
+        subjectId: input.subjectId,
+        actorAuthUserId: studentAuthUserId,
+      },
+      estimatedInputTokens: estimateTokens(question),
+      maxOutputTokens: 0,
+      call: async () => {
+        const result = await runtime.provider.embedTexts({
+          model: runtime.embeddingModel,
+          texts: [question],
+          taskType: 'RETRIEVAL_QUERY',
+          dimensions: runtime.embeddingDimensions,
+        });
+        return { value: result.vectors, usage: result.usage };
+      },
     });
+    const queryVector = queryVectors[0];
     if (!queryVector) throw new BadRequestError('Could not understand this question. Try rephrasing it.');
 
     const candidates = await withTenantDb(tenant.schemaName, async (db) => {
@@ -291,18 +336,36 @@ export class PgDoubtChatService implements DoubtChatService {
       mode,
       sourceTexts: sources.map((s) => `[${s.documentTitle} · ${s.chapter}]\n${s.content}`),
     });
-    const answer = truncateAnswer(
-      await runtime.provider.generateText({
-        model: runtime.chatModel,
-        systemInstruction,
-        history: context.history.map((turn) => ({
-          role: turn.role as 'user' | 'assistant',
-          content: turn.content,
-        })),
-        userMessage: question,
-        maxOutputTokens: 1024,
-      }),
-    );
+    const history = context.history.map((turn) => ({
+      role: turn.role as 'user' | 'assistant',
+      content: turn.content,
+    }));
+    const generated = await this.meter.run({
+      tenant,
+      feature: 'chat',
+      model: runtime.chatModel,
+      attribution: {
+        studentId: context.ctx.id,
+        classId: context.ctx.classId,
+        subjectId: input.subjectId,
+        actorAuthUserId: studentAuthUserId,
+      },
+      estimatedInputTokens: estimateTokens(
+        [systemInstruction, ...history.map((turn) => turn.content), question].join('\n'),
+      ),
+      maxOutputTokens: 1024,
+      call: async () => {
+        const result = await runtime.provider.generateText({
+          model: runtime.chatModel,
+          systemInstruction,
+          history,
+          userMessage: question,
+          maxOutputTokens: 1024,
+        });
+        return { value: result.text, usage: result.usage };
+      },
+    });
+    const answer = truncateAnswer(generated);
 
     // 4. Save the exchange and log the doubt for teacher insights.
     const assistantId = await withTenantDb(tenant.schemaName, async (db) =>

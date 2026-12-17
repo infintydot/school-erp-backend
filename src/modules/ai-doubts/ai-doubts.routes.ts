@@ -5,6 +5,8 @@ import { okResponse } from '../../lib/dto.js';
 import { BadRequestError } from '../../lib/errors.js';
 import { requirePermission, requireRoles, requireSuperAdmin, requireTenantSession } from '../../middleware/auth.js';
 import type { AppEnv } from '../../types/hono.js';
+import { PgGlobalAuditLogger, type AuditLogger } from '../super-admin/audit.service.js';
+import { extractActorMeta } from '../super-admin/super-admin.routes.js';
 import type { TeachersActor } from '../teachers/teaching-access.js';
 import {
   askDoubtSchema,
@@ -12,6 +14,7 @@ import {
   knowledgePdfFieldsSchema,
   subjectQuerySchema,
   updateAiSettingsSchema,
+  updateSchoolAiSettingsSchema,
 } from './ai-doubts.schemas.js';
 import type { AiSettingsService } from './ai-settings.service.js';
 import type { DoubtChatService } from './doubt-chat.service.js';
@@ -74,7 +77,7 @@ export function createKnowledgeRoutes(service: KnowledgeService): Hono<AppEnv> {
         title: form.get('title'),
       });
       const pdfBase64 = Buffer.from(await file.arrayBuffer()).toString('base64');
-      const bodyText = await service.extractPdfText(pdfBase64);
+      const bodyText = await service.extractPdfText(tenant, actorOf(c), pdfBase64);
       const created = await service.createDocument(tenant, actorOf(c), {
         ...fields,
         classId: fields.classId ?? null,
@@ -146,9 +149,12 @@ export function createDoubtChatRoutes(service: DoubtChatService): Hono<AppEnv> {
 
 /**
  * Platform owner side: `/api/v1/super-admin/ai/*`. Only the SUPER_ADMIN can read or change these.
- * The API key is accepted on write and never returned.
+ * API keys are accepted on write and never returned. Every change is written to the audit log, without the key.
  */
-export function createAiSettingsRoutes(service: AiSettingsService): Hono<AppEnv> {
+export function createAiSettingsRoutes(
+  service: AiSettingsService,
+  audit: AuditLogger = new PgGlobalAuditLogger(),
+): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.use('*', requireSuperAdmin());
 
@@ -158,8 +164,15 @@ export function createAiSettingsRoutes(service: AiSettingsService): Hono<AppEnv>
 
   routes.put('/settings', async (c) => {
     const user = c.get('authUser')!;
-    const body = updateAiSettingsSchema.parse(await c.req.json());
-    const settings = await service.updateSettings(body, user.id);
+    const { apiKey, ...changes } = updateAiSettingsSchema.parse(await c.req.json());
+    const settings = await service.updateSettings({ ...changes, apiKey }, user.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      action: 'AI_PLATFORM_SETTINGS_UPDATED',
+      resource: 'ai-settings',
+      statusCode: 200,
+      metadata: { ...changes, ...keyChange(apiKey) },
+    });
     return c.json(okResponse(settings), 200);
   });
 
@@ -171,5 +184,31 @@ export function createAiSettingsRoutes(service: AiSettingsService): Hono<AppEnv>
     return c.json(okResponse(await service.testConnection()), 200);
   });
 
+  routes.put('/schools/:tenantId/settings', async (c) => {
+    const tenantId = uuidSchema.parse(c.req.param('tenantId'));
+    const { enabled, apiKey } = updateSchoolAiSettingsSchema.parse(await c.req.json());
+    const settings = await service.updateSchoolSettings(tenantId, { enabled, apiKey }, c.get('authUser')!.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      tenantId,
+      action: 'AI_SCHOOL_SETTINGS_UPDATED',
+      resource: `ai-settings/${tenantId}`,
+      statusCode: 200,
+      metadata: { ...(enabled === undefined ? {} : { enabled }), ...keyChange(apiKey) },
+    });
+    return c.json(okResponse(settings), 200);
+  });
+
+  routes.post('/schools/:tenantId/test', async (c) => {
+    const tenantId = uuidSchema.parse(c.req.param('tenantId'));
+    return c.json(okResponse(await service.testSchoolConnection(tenantId, c.get('authUser')!.id)), 200);
+  });
+
   return routes;
+}
+
+/** What happened to a key, for the audit log. The key itself is never logged. */
+function keyChange(apiKey: string | null | undefined): { apiKey?: 'saved' | 'removed' } {
+  if (apiKey === undefined) return {};
+  return { apiKey: apiKey === null ? 'removed' : 'saved' };
 }

@@ -23,7 +23,7 @@ const dueQuerySchema = z.object({
   withinDays: z.coerce.number().int().min(1).max(90).default(7),
 });
 
-function extractActorMeta(c: Context<AppEnv>): ActorMeta {
+export function extractActorMeta(c: Context<AppEnv>): ActorMeta {
   const user = c.get('authUser')!;
   const forwarded = c.req.header('x-forwarded-for');
   const ipAddress = forwarded?.split(',')[0]?.trim() ?? c.req.header('x-real-ip') ?? null;

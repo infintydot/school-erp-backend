@@ -28,6 +28,14 @@ export const askDoubtSchema = z.object({
   chapter: z.string().trim().max(120).nullable().optional(),
 });
 
+export const updateSchoolAiSettingsSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    apiKey: z.string().trim().max(256).nullable().optional(),
+  })
+  .strict()
+  .refine((body) => body.enabled !== undefined || body.apiKey !== undefined, 'Nothing to change');
+
 export const updateAiSettingsSchema = z
   .object({
     enabled: z.boolean().optional(),

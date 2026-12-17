@@ -161,13 +161,14 @@ describe('Gemini client', () => {
       { body: { candidates: [{ content: { parts: [{ text: 'Force ' }, { text: 'is a push.' }] } }] } },
     ]);
     const client = new GeminiClient('SECRET-KEY', impl, 'https://example.test/v1beta');
-    const answer = await client.generateText({
+    const { text: answer, usage } = await client.generateText({
       model: 'gemini-2.5-flash',
       systemInstruction: 'sys',
       history: [{ role: 'assistant', content: 'earlier' }],
       userMessage: 'What is force?',
     });
     expect(answer).toBe('Force is a push.');
+    expect(usage).toMatchObject({ estimated: true });
     expect(calls[0]!.url).toBe('https://example.test/v1beta/models/gemini-2.5-flash:generateContent');
     expect(calls[0]!.url).not.toContain('SECRET-KEY');
     expect((calls[0]!.init!.headers as Record<string, string>)['x-goog-api-key']).toBe('SECRET-KEY');
@@ -180,7 +181,7 @@ describe('Gemini client', () => {
       { body: { embeddings: [{ values: [0.1, 0.2] }, { values: [0.3, 0.4] }] } },
     ]);
     const client = new GeminiClient('k', impl, 'https://example.test/v1beta');
-    const vectors = await client.embedTexts({
+    const { vectors } = await client.embedTexts({
       model: 'gemini-embedding-001',
       texts: ['a', 'b'],
       taskType: 'RETRIEVAL_DOCUMENT',
@@ -191,6 +192,25 @@ describe('Gemini client', () => {
       [0.3, 0.4],
     ]);
     expect(calls).toHaveLength(1);
+  });
+
+  it('reads the token counts Gemini reports, and counts thinking tokens as output', async () => {
+    const { impl } = fakeFetch([
+      {
+        body: {
+          candidates: [{ content: { parts: [{ text: 'Done.' }] } }],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 30, thoughtsTokenCount: 10 },
+        },
+      },
+    ]);
+    const client = new GeminiClient('k', impl, 'https://example.test/v1beta');
+    const { usage } = await client.generateText({
+      model: 'gemini-2.5-flash',
+      systemInstruction: 's',
+      history: [],
+      userMessage: 'q',
+    });
+    expect(usage).toEqual({ inputTokens: 120, outputTokens: 40, estimated: false });
   });
 
   it('turns provider errors into safe errors without the key', async () => {
