@@ -59,6 +59,8 @@ export const PERMISSIONS = [
   'school:master:manage',
   'school:academics:manage',
   'school:teachers:manage',
+  // Switches coordinator roles on and off. Part of no department: the School Admin grants it on purpose.
+  'staff:roles:manage',
   'school:students:manage',
   'school:hr:manage',
   'school:expenses:manage',
@@ -195,6 +197,7 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'school:master:manage',
     'school:academics:manage',
     'school:teachers:manage',
+    'staff:roles:manage',
     'school:students:manage',
     'school:hr:manage',
     'school:expenses:manage',
@@ -254,9 +257,13 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'marks:enter',
     'marks:read',
     'bucketing:read',
+    // Own class only: ai-controls.ts checks who the class teacher is.
+    'ai_controls:manage',
   ],
   SUBJECT_TEACHER: [
     'class:roster:read',
+    // First period of the day only: class-workspace.ts checks the timetable.
+    'attendance:mark',
     'marks:enter',
     'marks:read',
     'bucketing:read',
@@ -266,7 +273,6 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     'ai_knowledge:manage',
     'ai_insights:read',
     'ai_usage:read',
-    'ai_controls:manage',
   ],
   STUDENT: [
     'attendance:read',

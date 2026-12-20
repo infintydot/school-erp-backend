@@ -5,7 +5,6 @@ import {
   getEffectivePermissions,
   getEffectiveRoles,
   isImportantDeleteAuthorized,
-  type DepartmentKey,
   type Role,
 } from '../../src/auth/roles.js';
 import { loadEnv } from '../../src/config/env.js';
@@ -16,6 +15,7 @@ import {
   computeWorkingHours,
   type OperationsService,
 } from '../../src/modules/operations/operations.service.js';
+import type { TimetableService } from '../../src/modules/timetable/timetable.service.js';
 import type { SchoolMasterService } from '../../src/modules/school-master/school-master.service.js';
 import type { SuperAdminService } from '../../src/modules/super-admin/super-admin.service.js';
 import type { TeachersService } from '../../src/modules/teachers/teachers.service.js';
@@ -80,7 +80,7 @@ const mockTenantRepo: TenantRepository = {
 function makeUser(
   id: string,
   role: Role,
-  departmentPermissions: DepartmentKey[] = [],
+  departmentPermissions: string[] = [],
   tenantId: string | null = TENANT_ID,
 ): AuthenticatedUser {
   return {
@@ -103,6 +103,7 @@ const users: Record<string, AuthenticatedUser> = {
   subAccounts: makeUser('sub-acc', 'SUB_ADMIN', ['accounts']),
   subTransport: makeUser('sub-trn', 'SUB_ADMIN', ['transport']),
   subTeachers: makeUser('sub-tch', 'SUB_ADMIN', ['teachers', 'announcements']),
+  subRoles: makeUser('sub-rol', 'SUB_ADMIN', ['teachers', 'staff:roles:manage']),
   accounts: makeUser('acc-1', 'ACCOUNTS_STAFF'),
   hr: makeUser('hr-1', 'HR'),
   academic: makeUser('acad-1', 'ACADEMIC_COORDINATOR'),
@@ -134,19 +135,25 @@ function buildApp() {
     },
   } as unknown as SuperAdminService;
 
+  const timetableService = {
+    async placeLesson() {},
+    async publishDraft() {},
+    async discardDraft() {},
+    async assignCover() {},
+    async applyAutofill() {},
+  } as unknown as TimetableService;
+
   const schoolMasterService = {
-    async replaceClassTimetable(_t, classId, input) {
-      return input.slots.map((s, i) => ({ id: `slot-${i}`, classId, ...s, createdAt: NOW }));
-    },
-    async deleteTimetableSlot(_t, _c, slotId) {
-      return { deleted: true as const, id: slotId };
-    },
     async createClass(_t, input) {
       return { id: CLASS_ID, ...input, classTeacherStaffId: null, createdAt: NOW, updatedAt: NOW };
     },
     async deleteClass(_t, classId) {
       return { deleted: true as const, id: classId };
     },
+    async getStaffRoles() {
+      return {};
+    },
+    async setExtraRoles() {},
     async createStaff(_t, input) {
       return {
         staff: {
@@ -353,6 +360,7 @@ function buildApp() {
     tenantRepository: mockTenantRepo,
     superAdminService,
     schoolMasterService,
+    timetableService,
     financeService,
     operationsService,
     teachersService,
@@ -441,6 +449,25 @@ describe('Comprehensive Roles, Sub-Admin Departments, Deletes, HR, Expenses/Inve
       })).status,
     ).toBe(403);
 
+    // Extra roles need their own permission; managing teachers is not enough
+    for (const [tok, status] of [
+      ['admin', 200], ['subRoles', 200], ['subTeachers', 403], ['hr', 403], ['exam', 403], ['subjectTeacher', 403],
+    ] as const) {
+      const saved = await app.request(`/api/v1/staff/${STAFF_ID}/roles`, {
+        method: 'PUT',
+        headers: h(tok),
+        body: JSON.stringify({ roles: ['EXAM_COORDINATOR'] }),
+      });
+      expect(saved.status).toBe(status);
+      expect((await app.request(`/api/v1/staff/${STAFF_ID}/roles`, { headers: h(tok) })).status).toBe(status);
+    }
+    const adminRole = await app.request(`/api/v1/staff/${STAFF_ID}/roles`, {
+      method: 'PUT',
+      headers: h('admin'),
+      body: JSON.stringify({ roles: ['SCHOOL_ADMIN'] }),
+    });
+    expect(adminRole.status).toBeGreaterThanOrEqual(400);
+
     cleanup();
   });
 
@@ -452,33 +479,32 @@ describe('Comprehensive Roles, Sub-Admin Departments, Deletes, HR, Expenses/Inve
       'content-type': 'application/json',
     });
 
-    // Academic Coordinator & Class Teacher can both create/update class timetables
-    const timetableBody = JSON.stringify({
-      slots: [
-        {
-          subjectId: SUBJECT_ID,
-          staffId: STAFF_ID,
-          dayOfWeek: 1,
-          periodNumber: 1,
-          startTime: '09:00',
-          endTime: '09:45',
-        },
-      ],
-    });
-    expect(
-      (await app.request(`/api/v1/academics/classes/${CLASS_ID}/timetable`, {
+    // Academic Coordinator & Class Teacher both edit the draft, but only the coordinator publishes it
+    const timetable = '/api/v1/academics/timetable';
+    for (const [role, publishStatus] of [['academic', 200], ['classTeacher', 403]] as const) {
+      const placed = await app.request(`${timetable}/classes/${CLASS_ID}/days/1/periods/1`, {
         method: 'PUT',
-        headers: h('academic'),
-        body: timetableBody,
-      })).status,
-    ).toBe(200);
-    expect(
-      (await app.request(`/api/v1/academics/classes/${CLASS_ID}/timetable`, {
+        headers: h(role),
+        body: JSON.stringify({ subjectId: SUBJECT_ID }),
+      });
+      expect(placed.status).toBe(200);
+      const published = await app.request(`${timetable}/draft/publish`, { method: 'POST', headers: h(role) });
+      expect(published.status).toBe(publishStatus);
+      const discarded = await app.request(`${timetable}/draft`, { method: 'DELETE', headers: h(role) });
+      expect(discarded.status).toBe(publishStatus);
+      const covered = await app.request(`${timetable}/covers`, {
         method: 'PUT',
-        headers: h('classTeacher'),
-        body: timetableBody,
-      })).status,
-    ).toBe(200);
+        headers: h(role),
+        body: JSON.stringify({ date: '2026-07-20', classId: CLASS_ID, periodNumber: 1, staffId: STAFF_ID }),
+      });
+      expect(covered.status).toBe(publishStatus);
+      const filled = await app.request(`${timetable}/autofill`, {
+        method: 'POST',
+        headers: h(role),
+        body: JSON.stringify({ lessons: [{ classId: CLASS_ID, subjectId: SUBJECT_ID, day: 1, period: 1 }] }),
+      });
+      expect(filled.status).toBe(publishStatus);
+    }
 
     // Exam Coordinator can schedule school-wide exams with time & room and delete mistaken ones
     expect(

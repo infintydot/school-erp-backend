@@ -4,6 +4,7 @@ import { okResponse } from '../../lib/dto.js';
 import { requireAnyPermission, requirePermission, requireTenantSession } from '../../middleware/auth.js';
 import type { AppEnv } from '../../types/hono.js';
 import {
+  attendanceSheetQuerySchema,
   bulkAttendanceSchema,
   bulkMarksEntrySchema,
   classAnalyticsQuerySchema,
@@ -46,20 +47,41 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
 
   /**
    * POST /api/v1/teachers/attendance/bulk
-   * Fast daily Present/Absent/Late/Excused bulk toggle.
+   * Fast daily Present/Absent/Late/Excused bulk toggle. The first-period teacher marks it;
+   * the class teacher can stand in.
    */
   routes.post('/attendance/bulk', requirePermission('attendance:mark'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const body = bulkAttendanceSchema.parse(await c.req.json());
-    const summary = await service.markBulkAttendance(tenant, body, user.id);
+    const summary = await service.markBulkAttendance(tenant, body, actorOf(c));
     return c.json(okResponse(summary), 200);
   });
 
-  routes.get('/attendance', requirePermission('attendance:read'), async (c) => {
+  routes.get('/attendance/sheet', requirePermission('attendance:mark'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const query = attendanceSheetQuerySchema.parse(c.req.query());
+    return c.json(okResponse(await service.getAttendanceSheet(tenant, query.classId, query.date, actorOf(c))), 200);
+  });
+
+  /** GET /api/v1/teachers/my-classes: the caller's own classes and today's periods. */
+  routes.get('/my-classes', requirePermission('class:roster:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    return c.json(okResponse(await service.getTeachingDay(tenant, actorOf(c))), 200);
+  });
+
+  routes.get('/my-classes/:classId/subjects/:subjectId', requirePermission('class:roster:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const classId = uuidSchema.parse(c.req.param('classId'));
+    const subjectId = uuidSchema.parse(c.req.param('subjectId'));
+    return c.json(okResponse(await service.getTeachingRoster(tenant, classId, subjectId, actorOf(c))), 200);
+  });
+
+  // Students and parents also hold attendance:read, for their own records in the portals.
+  // The roster permission keeps this whole-class register to staff.
+  routes.get('/attendance', requirePermission('attendance:read'), requirePermission('class:roster:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const query = getAttendanceQuerySchema.parse(c.req.query());
-    const records = await service.getClassAttendance(tenant, query.classId, query.date);
+    const records = await service.getClassAttendance(tenant, query.classId, query.date, actorOf(c));
     return c.json(okResponse(records), 200);
   });
 
@@ -69,16 +91,15 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
    */
   routes.post('/broadcasts', requirePermission('parent_broadcast:send'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const body = createBroadcastSchema.parse(await c.req.json());
-    const created = await service.createParentBroadcast(tenant, body, user.id);
+    const created = await service.createParentBroadcast(tenant, body, actorOf(c));
     return c.json(okResponse(created), 201);
   });
 
   routes.get('/broadcasts', requirePermission('class:roster:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const classId = uuidSchema.parse(c.req.query('classId'));
-    const rows = await service.listClassBroadcasts(tenant, classId);
+    const rows = await service.listClassBroadcasts(tenant, classId, actorOf(c));
     return c.json(okResponse(rows), 200);
   });
 
@@ -104,16 +125,15 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
    */
   routes.post('/behavior', requirePermission('behavior:rate'), async (c) => {
     const tenant = c.get('tenant')!;
-    const user = c.get('authUser')!;
     const body = createBehaviorRatingSchema.parse(await c.req.json());
-    const created = await service.createBehaviorRating(tenant, body, user.id);
+    const created = await service.createBehaviorRating(tenant, body, actorOf(c));
     return c.json(okResponse(created), 201);
   });
 
   routes.get('/behavior', requirePermission('class:roster:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const studentId = uuidSchema.parse(c.req.query('studentId'));
-    const rows = await service.listStudentBehaviorRatings(tenant, studentId);
+    const rows = await service.listStudentBehaviorRatings(tenant, studentId, actorOf(c));
     return c.json(okResponse(rows), 200);
   });
 
@@ -141,7 +161,7 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const tenant = c.get('tenant')!;
     const classId = optionalUuidSchema.parse(c.req.query('classId'));
     const status = c.req.query('status');
-    const rows = await service.listPtaAppointments(tenant, { classId, status });
+    const rows = await service.listPtaAppointments(tenant, { classId, status }, actorOf(c));
     return c.json(okResponse(rows), 200);
   });
 
@@ -149,7 +169,7 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const tenant = c.get('tenant')!;
     const appointmentId = uuidSchema.parse(c.req.param('appointmentId'));
     const body = updatePtaAppointmentSchema.parse(await c.req.json());
-    const updated = await service.updatePtaAppointment(tenant, appointmentId, body);
+    const updated = await service.updatePtaAppointment(tenant, appointmentId, body, actorOf(c));
     return c.json(okResponse(updated), 200);
   });
 
@@ -222,6 +242,17 @@ export function createTeachersRoutes(service: TeachersService): Hono<AppEnv> {
     const studentId = uuidSchema.parse(c.req.param('studentId'));
     const progress = await service.getStudentProgressForStaff(tenant, studentId, actorOf(c));
     return c.json(okResponse(progress), 200);
+  });
+
+  /**
+   * GET /api/v1/teachers/students/:studentId/attendance
+   * One student's attendance, for a class this teacher teaches.
+   */
+  routes.get('/students/:studentId/attendance', requirePermission('bucketing:read'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const studentId = uuidSchema.parse(c.req.param('studentId'));
+    const summary = await service.getStudentAttendanceForStaff(tenant, studentId, actorOf(c));
+    return c.json(okResponse(summary), 200);
   });
 
   /**

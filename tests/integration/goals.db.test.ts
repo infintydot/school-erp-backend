@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import pg from 'pg';
+import type pg from 'pg';
 import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
 import type { PgPortalsService } from '../../src/modules/portals/portals.service.js';
 import type { PgTeachersService } from '../../src/modules/teachers/teachers.service.js';
 import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
+import { dropTestSchema, openTestDatabase } from '../helpers/test-database.js';
 
 /**
  * Student goals against a real PostgreSQL database. Skipped unless TEST_DATABASE_URL is set.
@@ -41,7 +42,7 @@ const THREE_SECTIONS = [
 ];
 
 describe.skipIf(!TEST_DATABASE_URL)('Student goals on PostgreSQL', () => {
-  let sql: pg.Client;
+  let sql: pg.Pool;
   let teachers: PgTeachersService;
   let portals: PgPortalsService;
   let closePools: () => Promise<void>;
@@ -103,9 +104,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Student goals on PostgreSQL', () => {
     teachers = new teachersModule.PgTeachersService();
     portals = new portalsModule.PgPortalsService();
 
-    sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
-    await sql.connect();
-    await sql.query(`SET search_path TO ${SCHEMA}`);
+    sql = openTestDatabase(TEST_DATABASE_URL!, SCHEMA);
     id.year = await insert(
       `INSERT INTO academic_years (name, start_date, end_date, is_current) VALUES ('2026', '2026-06-01', '2027-05-01', true)`,
     );
@@ -128,12 +127,12 @@ describe.skipIf(!TEST_DATABASE_URL)('Student goals on PostgreSQL', () => {
        VALUES ('u-Asha', 'Asha', 'Asha', $1, '10', 'Parent', '9999999999')`,
       [id.classA],
     );
-  }, 60_000);
+  });
 
   afterAll(async () => {
-    await sql?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     await sql?.end();
     await closePools?.();
+    await dropTestSchema(TEST_DATABASE_URL!, SCHEMA);
   });
 
   it('builds goals from published marks only', async () => {

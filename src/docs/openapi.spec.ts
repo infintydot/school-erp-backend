@@ -37,10 +37,10 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
   return {
     openapi: '3.1.0',
     info: {
-      title: 'Smart School Management SaaS — Backend API',
+      title: 'Schoster Backend API',
       version: '1.0.0',
       description:
-        'Multi-tenant School ERP backend built with HonoJS, Better Auth (HttpOnly Secure Cookies), Drizzle ORM, and Neon PostgreSQL (schema-per-tenant isolation). Sign in first via POST /api/auth/sign-in/email (or see /api/auth/reference) so your browser stores the HttpOnly session cookie automatically.',
+        'Multi-tenant Schoster backend built with HonoJS, Better Auth (HttpOnly Secure Cookies), Drizzle ORM, and Neon PostgreSQL (schema-per-tenant isolation). Sign in first via POST /api/auth/sign-in/email (or see /api/auth/reference) so your browser stores the HttpOnly session cookie automatically.',
     },
     servers: [{ url: serverUrl, description: 'Current Server' }],
     tags: [
@@ -194,6 +194,9 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       // --- Tier 2A: School Master & Academics ---
       '/api/v1/school/dashboard': {
         get: { tags: ['Tier 2A: School Master'], summary: 'Master school dashboard summary (Admin only)', parameters: [tenantHeaderParam], responses: okResp() },
+      },
+      '/api/v1/school/registers': {
+        get: { tags: ['Tier 2A: School Master'], summary: 'Attendance today for every class, with who takes it', parameters: [tenantHeaderParam], responses: okResp() },
       },
       '/api/v1/academics/years': {
         get: { tags: ['Tier 2A: School Master'], summary: 'List academic years', parameters: [tenantHeaderParam], responses: okResp() },
@@ -372,7 +375,7 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
       '/api/v1/hr/payroll/generate': {
         post: {
           tags: ['Tier 2B: Operations'],
-          summary: 'Generate monthly payroll & payslip (auto LOP + PF deductions)',
+          summary: 'Generate monthly payroll & payslip (auto LOP + PF deductions, plus ESI + tax from the saved salary structure; otherDeductionsMinorUnits, if sent, must be the full total including ESI + tax)',
           parameters: [tenantHeaderParam],
           requestBody: jsonBody({ staffId: 'uuid', payMonth: '2026-07', grossMinorUnits: 5000000, lopDays: 1, pfPercentage: 12 }),
           responses: createdResp(),

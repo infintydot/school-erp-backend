@@ -32,9 +32,11 @@ const envSchema = z.object({
       'DIRECT_DATABASE_URL must use postgres:// or postgresql:// scheme',
     )
     .optional(),
-  DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
-  DB_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
-  DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(1000).default(5_000),
+  DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(30),
+  /** Stay open all the time. Opening one takes seconds, so a busy moment must not have to wait for it. */
+  DB_POOL_MIN: z.coerce.number().int().min(0).max(100).default(15),
+  DB_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).default(300_000),
+  DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(1000).default(15_000),
 
   // Better Auth
   BETTER_AUTH_SECRET: z

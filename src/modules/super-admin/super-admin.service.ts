@@ -862,25 +862,16 @@ export class PgSuperAdminService implements SuperAdminService {
 
     const entries = Object.entries(input.features) as Array<[SaasFeatureKey, boolean]>;
 
-    await db.transaction(async (tx) => {
-      for (const [featureKey, enabled] of entries) {
-        await tx
-          .insert(tenantFeatureFlags)
-          .values({
-            tenantId,
-            featureKey,
-            enabled,
-            updatedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: [tenantFeatureFlags.tenantId, tenantFeatureFlags.featureKey],
-            set: {
-              enabled: sql`excluded.enabled`,
-              updatedAt: new Date(),
-            },
-          });
-      }
-    });
+    if (entries.length > 0) {
+      const now = new Date();
+      await db
+        .insert(tenantFeatureFlags)
+        .values(entries.map(([featureKey, enabled]) => ({ tenantId, featureKey, enabled, updatedAt: now })))
+        .onConflictDoUpdate({
+          target: [tenantFeatureFlags.tenantId, tenantFeatureFlags.featureKey],
+          set: { enabled: sql`excluded.enabled`, updatedAt: now },
+        });
+    }
 
     this.tenantCacheInvalidator?.(tenant.slug, tenant.customDomain);
 
@@ -907,11 +898,10 @@ export class PgSuperAdminService implements SuperAdminService {
       const schools = await tx.select({ schema: tenants.schemaName }).from(tenants)
         .where(eq(tenants.status, 'active'));
       if (!schools.length) throw new BadRequestError('There are no active schools to notify.');
-      for (const school of schools) {
-        await tx.execute(sql`INSERT INTO ${sql.identifier(school.schema)}.announcements
+      await Promise.all(schools.map(school =>
+        tx.execute(sql`INSERT INTO ${sql.identifier(school.schema)}.announcements
           (title, body, category, target_audience, published_by_user_id)
-          VALUES (${input.title}, ${input.message}, ${input.severity === 'critical' ? 'urgent' : 'general'}, 'all', ${actor.actorId})`);
-      }
+          VALUES (${input.title}, ${input.message}, ${input.severity === 'critical' ? 'urgent' : 'general'}, 'all', ${actor.actorId})`)));
       const [event] = await tx.insert(globalAuditLogs).values({
         ...actor, action: 'platform.notice.published', resource: 'maintenance-notices',
         statusCode: 201, metadata: { ...input, schoolCount: schools.length },

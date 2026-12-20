@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import pg from 'pg';
+import type pg from 'pg';
 import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
 import type { ObjectStorageService } from '../../src/lib/storage.js';
@@ -8,6 +8,7 @@ import type {
   HomeworkUpload,
   PgHomeworkService,
 } from '../../src/modules/homework/homework.service.js';
+import { dropTestSchema, openTestDatabase } from '../helpers/test-database.js';
 
 /**
  * Runs the homework workflow against a real PostgreSQL database.
@@ -80,7 +81,7 @@ const FUTURE = '2099-01-01';
 
 describe.skipIf(!TEST_DATABASE_URL)('Homework workflow on PostgreSQL', () => {
   const storage = new MemoryStorage();
-  let sql: pg.Client;
+  let sql: pg.Pool;
   let service: PgHomeworkService;
   let closePools: () => Promise<void>;
   const id: Record<string, string> = {};
@@ -107,9 +108,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Homework workflow on PostgreSQL', () => {
     await provisionTenantSchema({ schemaName: SCHEMA, schoolName: tenant.name });
     service = new homework.PgHomeworkService(storage);
 
-    sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
-    await sql.connect();
-    await sql.query(`SET search_path TO ${SCHEMA}`);
+    sql = openTestDatabase(TEST_DATABASE_URL!, SCHEMA);
     id.year = await insert(
       `INSERT INTO academic_years (name, start_date, end_date) VALUES ('2026', '2026-06-01', '2027-05-01')`,
     );
@@ -140,12 +139,12 @@ describe.skipIf(!TEST_DATABASE_URL)('Homework workflow on PostgreSQL', () => {
         [`u-${name}`, name, id[cls]],
       );
     }
-  }, 60_000);
+  });
 
   afterAll(async () => {
-    await sql?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     await sql?.end();
     await closePools?.();
+    await dropTestSchema(TEST_DATABASE_URL!, SCHEMA);
   });
 
   it('limits teachers to the classes and subjects they teach', async () => {

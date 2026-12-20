@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import pg from 'pg';
+import type pg from 'pg';
 import { randomBytes } from 'node:crypto';
 import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
@@ -12,6 +12,7 @@ import type {
   PdfTextResult,
 } from '../../src/modules/ai-doubts/ai-provider.js';
 import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
+import { dropTestSchema, openTestDatabase } from '../helpers/test-database.js';
 
 /**
  * Adaptive Doubt Chatbot against a real PostgreSQL database. Skipped unless TEST_DATABASE_URL is set.
@@ -36,6 +37,7 @@ const tenant: TenantContext = {
 
 const mathsTeacher: TeachersActor = { userId: 'u-maths', effectiveRoles: ['SUBJECT_TEACHER'] as Role[] };
 const otherTeacher: TeachersActor = { userId: 'u-other', effectiveRoles: ['SUBJECT_TEACHER'] as Role[] };
+const classTeacher: TeachersActor = { userId: 'u-class', effectiveRoles: ['CLASS_TEACHER'] as Role[] };
 const admin: TeachersActor = { userId: 'u-admin', effectiveRoles: ['SCHOOL_ADMIN'] as Role[] };
 
 /**
@@ -75,7 +77,7 @@ class FakeAi implements AiProvider {
 }
 
 describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () => {
-  let sql: pg.Client;
+  let sql: pg.Pool;
   let closePools: () => Promise<void>;
   const fake = new FakeAi();
   const id: Record<string, string> = {};
@@ -156,19 +158,22 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     knowledge = new knowledgeModule.PgKnowledgeService(aiService, meter);
     chat = new chatModule.PgDoubtChatService(aiService, meter);
 
-    sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
-    await sql.connect();
-    await sql.query(`SET search_path TO ${SCHEMA}`);
+    sql = openTestDatabase(TEST_DATABASE_URL!, SCHEMA);
     id.year = await insert(
       `INSERT INTO academic_years (name, start_date, end_date, is_current) VALUES ('2026', '2026-06-01', '2027-05-01', true)`,
     );
     await sql.query(
       `INSERT INTO staff_profiles (auth_user_id, employee_code, full_name, email, designation, primary_role)
        VALUES ('u-maths', 'maths', 'Maths Teacher', 'maths@school.test', 'Teacher', 'SUBJECT_TEACHER'),
-              ('u-other', 'other', 'Other Teacher', 'other@school.test', 'Teacher', 'SUBJECT_TEACHER')`,
+              ('u-other', 'other', 'Other Teacher', 'other@school.test', 'Teacher', 'SUBJECT_TEACHER'),
+              ('u-class', 'class', 'Class Teacher', 'class@school.test', 'Teacher', 'CLASS_TEACHER')`,
     );
     id.maths = (await sql.query(`SELECT id FROM staff_profiles WHERE auth_user_id='u-maths'`)).rows[0].id;
     id.classA = await insert(`INSERT INTO classes (academic_year_id, grade_name, section) VALUES ($1, '10', 'A')`, [id.year]);
+    await sql.query(
+      `UPDATE classes SET class_teacher_staff_id = (SELECT id FROM staff_profiles WHERE auth_user_id='u-class') WHERE id = $1`,
+      [id.classA],
+    );
     id.subjectMaths = await insert(`INSERT INTO subjects (code, name) VALUES ('MAT', 'Maths')`);
     id.subjectScience = await insert(`INSERT INTO subjects (code, name) VALUES ('SCI', 'Science')`);
     await sql.query(
@@ -225,12 +230,12 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
       mathsTeacher,
     );
     await teachers.publishExamMarks(tenant, exam.id, { allowMissing: true } as never, mathsTeacher);
-  }, 90_000);
+  });
 
   afterAll(async () => {
-    await sql?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     await sql?.end();
     await closePools?.();
+    await dropTestSchema(TEST_DATABASE_URL!, SCHEMA);
   });
 
   it('stores the Gemini key encrypted and never returns it', async () => {
@@ -452,8 +457,8 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     expect(answer.answer).toContain('Answer to:');
   });
 
-  it('lets a subject teacher switch AI off for a student in their own subject only', async () => {
-    await usage.setStudent(tenant, mathsTeacher, {
+  it('lets only the class teacher switch AI off for a student in a subject', async () => {
+    await usage.setStudent(tenant, classTeacher, {
       studentId: id.Asha!,
       subjectId: id.subjectMaths!,
       enabled: false,
@@ -463,15 +468,27 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
       chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
     ).rejects.toMatchObject({
       statusCode: 403,
-      message: 'AI help is paused for you in this subject. Ask your subject teacher.',
+      message: 'AI help is paused for you in this subject. Ask your class teacher.',
     });
+    await sql.query(`INSERT INTO classes (academic_year_id, grade_name, section) VALUES ($1, '10', 'Z')`, [id.year]);
+    const ownClasses = await usage.classTeacherAi(tenant, classTeacher);
+    expect(ownClasses).toHaveLength(1);
+    const [own] = ownClasses;
+    expect(own).toMatchObject({
+      className: '10-A',
+      aiEnabled: true,
+      subjects: [{ subjectId: id.subjectMaths, subjectName: 'Maths' }],
+    });
+    expect(own!.students.find((s) => s.fullName === 'Asha')!.pausedSubjectIds).toEqual([id.subjectMaths]);
+    expect(own!.students.find((s) => s.fullName === 'Bala')!.pausedSubjectIds).toEqual([]);
+    expect(await usage.classTeacherAi(tenant, mathsTeacher)).toEqual([]);
     await expect(
       usage.setStudent(tenant, otherTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true }),
     ).rejects.toMatchObject({ statusCode: 403 });
     await expect(
-      usage.setStudent(tenant, mathsTeacher, { studentId: id.Asha!, subjectId: id.subjectScience!, enabled: false }),
+      usage.setStudent(tenant, mathsTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true }),
     ).rejects.toMatchObject({ statusCode: 403 });
-    await usage.setStudent(tenant, mathsTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true });
+    await usage.setStudent(tenant, classTeacher, { studentId: id.Asha!, subjectId: id.subjectMaths!, enabled: true });
     const audit = await usage.audit(tenant, admin);
     expect(audit.filter((row) => row.scope === 'student').length).toBeGreaterThanOrEqual(2);
     expect(audit.filter((row) => row.scope === 'class').length).toBeGreaterThanOrEqual(2);

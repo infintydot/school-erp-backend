@@ -13,10 +13,13 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:db": "tsx tests/run-db-tests.ts",
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:migrate-tenants": "tsx src/scripts/migrate-tenants.ts",
+    "db:sync-teacher-roles": "tsx src/scripts/sync-teacher-roles.ts",
+    "db:drop-test-schemas": "tsx src/scripts/drop-test-schemas.ts",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "seed:super-admin": "tsx src/scripts/seed-super-admin.ts"

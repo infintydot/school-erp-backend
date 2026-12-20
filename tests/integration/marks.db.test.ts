@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import pg from 'pg';
+import type pg from 'pg';
 import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
 import type { PgPortalsService } from '../../src/modules/portals/portals.service.js';
 import type { PgTeachersService } from '../../src/modules/teachers/teachers.service.js';
 import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
+import { dropTestSchema, openTestDatabase } from '../helpers/test-database.js';
 
 /**
  * Runs marks entry, publishing and doubts against a real PostgreSQL database.
@@ -45,7 +46,7 @@ const THREE_SECTIONS = [
 ];
 
 describe.skipIf(!TEST_DATABASE_URL)('Marks workflow on PostgreSQL', () => {
-  let sql: pg.Client;
+  let sql: pg.Pool;
   let service: PgTeachersService;
   let portals: PgPortalsService;
   let closePools: () => Promise<void>;
@@ -116,9 +117,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Marks workflow on PostgreSQL', () => {
     service = new teachers.PgTeachersService();
     portals = new portalsModule.PgPortalsService();
 
-    sql = new pg.Client({ connectionString: TEST_DATABASE_URL });
-    await sql.connect();
-    await sql.query(`SET search_path TO ${SCHEMA}`);
+    sql = openTestDatabase(TEST_DATABASE_URL!, SCHEMA);
     id.year = await insert(
       `INSERT INTO academic_years (name, start_date, end_date) VALUES ('2026', '2026-06-01', '2027-05-01')`,
     );
@@ -161,12 +160,12 @@ describe.skipIf(!TEST_DATABASE_URL)('Marks workflow on PostgreSQL', () => {
         [`u-${name}`, name, id[cls], roll],
       );
     }
-  }, 60_000);
+  });
 
   afterAll(async () => {
-    await sql?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     await sql?.end();
     await closePools?.();
+    await dropTestSchema(TEST_DATABASE_URL!, SCHEMA);
   });
 
   it('adds up sections, keeps drafts private and shows marks once published', async () => {

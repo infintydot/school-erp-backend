@@ -78,23 +78,20 @@ export function createAuthProfileRoutes(): Hono<AppEnv> {
               }
             } else if (user.role !== 'PARENT' && user.role !== 'SUPER_ADMIN') {
               const [staff] = await db
-                .select({ id: staffProfiles.id })
+                .select({
+                  id: staffProfiles.id,
+                  classId: classes.id,
+                  gradeName: classes.gradeName,
+                  section: classes.section,
+                })
                 .from(staffProfiles)
+                .leftJoin(classes, eq(classes.classTeacherStaffId, staffProfiles.id))
                 .where(eq(staffProfiles.authUserId, user.id))
                 .limit(1);
               if (staff) {
                 staffId = staff.id;
-                const [cls] = await db
-                  .select({
-                    id: classes.id,
-                    gradeName: classes.gradeName,
-                    section: classes.section,
-                  })
-                  .from(classes)
-                  .where(eq(classes.classTeacherStaffId, staff.id))
-                  .limit(1);
-                assignedClassId = cls?.id ?? null;
-                assignedClassName = cls ? `Grade ${cls.gradeName}-${cls.section}` : null;
+                assignedClassId = staff.classId;
+                assignedClassName = staff.classId ? `Grade ${staff.gradeName}-${staff.section}` : null;
               }
             }
           });

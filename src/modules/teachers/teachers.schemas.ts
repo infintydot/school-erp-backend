@@ -27,6 +27,12 @@ export const getAttendanceQuerySchema = z.object({
   date: z.string().regex(isoDateRegex, 'date must be YYYY-MM-DD'),
 });
 
+/** Without a date the sheet is for today in the school's timezone. */
+export const attendanceSheetQuerySchema = z.object({
+  classId: z.string().uuid(),
+  date: z.string().regex(isoDateRegex, 'date must be YYYY-MM-DD').optional(),
+});
+
 export const createBroadcastSchema = z.object({
   classId: z.string().uuid(),
   title: z.string().trim().min(3).max(160),

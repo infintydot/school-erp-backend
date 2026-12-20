@@ -1,19 +1,21 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   aiClassControls,
   aiControlAudit,
   aiStudentControls,
   classes,
+  staffProfiles,
   students,
   subjects,
+  subjectTeacherAssignments,
 } from '../../db/schemas/tenant.schema.js';
 import type { TenantDb } from '../../db/tenant/tenant-db.js';
 import { ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import type { TeachersActor } from '../teachers/teaching-access.js';
-import { isSubjectTeacherOf } from '../teachers/teaching-access.js';
+import { isClassTeacherOf } from '../teachers/teaching-access.js';
 
 export const AI_PAUSED_FOR_CLASS = 'AI help is paused for your class by your school.';
-export const AI_PAUSED_FOR_STUDENT = 'AI help is paused for you in this subject. Ask your subject teacher.';
+export const AI_PAUSED_FOR_STUDENT = 'AI help is paused for you in this subject. Ask your class teacher.';
 
 /**
  * Called before any paid call for a student. Class switch first, then the student-and-subject switch.
@@ -71,7 +73,7 @@ export async function setClassAi(
   });
 }
 
-/** School admin, or a subject teacher who teaches this student's class in this subject. */
+/** School admin, or the class teacher of this student's class. Teaching the subject is not enough. */
 export async function setStudentAi(
   db: TenantDb,
   actor: TeachersActor,
@@ -95,11 +97,11 @@ export async function setStudentAi(
       .where(
         and(
           eq(students.id, input.studentId),
-          isSubjectTeacherOf(db, actor.userId, student.classId, input.subjectId),
+          isClassTeacherOf(db, actor.userId, student.classId),
         ),
       )
       .limit(1);
-    if (!allowed) throw new ForbiddenError('You can only change AI help for students in subjects you teach');
+    if (!allowed) throw new ForbiddenError('Only the class teacher can change AI help for this student');
   }
 
   await db.transaction(async (tx) => {
@@ -125,6 +127,84 @@ export async function setStudentAi(
       reason: input.reason,
     });
   });
+}
+
+export interface ClassTeacherAiClass {
+  classId: string;
+  className: string;
+  /** The school admin's switch for the whole class. */
+  aiEnabled: boolean;
+  subjects: Array<{ subjectId: string; subjectName: string }>;
+  students: Array<{
+    studentId: string;
+    fullName: string;
+    rollNumber: string | null;
+    /** Subjects where AI help is off for this student. */
+    pausedSubjectIds: string[];
+  }>;
+}
+
+/** The classes this user is the class teacher of, with each student's AI switches. */
+export async function listClassTeacherAi(db: TenantDb, actor: TeachersActor): Promise<ClassTeacherAiClass[]> {
+  const classRows = await db
+    .select({
+      id: classes.id,
+      gradeName: classes.gradeName,
+      section: classes.section,
+      aiEnabled: aiClassControls.aiEnabled,
+    })
+    .from(classes)
+    .innerJoin(staffProfiles, eq(staffProfiles.id, classes.classTeacherStaffId))
+    .leftJoin(aiClassControls, eq(aiClassControls.classId, classes.id))
+    .where(and(eq(staffProfiles.authUserId, actor.userId), eq(staffProfiles.isActive, true)))
+    .orderBy(asc(classes.gradeName), asc(classes.section));
+  if (classRows.length === 0) return [];
+  const classIds = classRows.map((c) => c.id);
+
+  const subjectQuery = db
+    .selectDistinct({
+      classId: subjectTeacherAssignments.classId,
+      subjectId: subjects.id,
+      subjectName: subjects.name,
+    })
+    .from(subjectTeacherAssignments)
+    .innerJoin(subjects, eq(subjects.id, subjectTeacherAssignments.subjectId))
+    .where(inArray(subjectTeacherAssignments.classId, classIds))
+    .orderBy(asc(subjects.name));
+  const studentQuery = db
+    .select({
+      id: students.id,
+      fullName: students.fullName,
+      rollNumber: students.rollNumber,
+      classId: students.classId,
+    })
+    .from(students)
+    .where(and(inArray(students.classId, classIds), eq(students.status, 'active')))
+    .orderBy(asc(students.fullName));
+  const pausedQuery = db
+    .select({ studentId: aiStudentControls.studentId, subjectId: aiStudentControls.subjectId })
+    .from(aiStudentControls)
+    .innerJoin(students, eq(students.id, aiStudentControls.studentId))
+    .where(and(inArray(students.classId, classIds), eq(aiStudentControls.aiEnabled, false)));
+
+  const [subjectRows, studentRows, pausedRows] = await Promise.all([subjectQuery, studentQuery, pausedQuery]);
+
+  return classRows.map((cls) => ({
+    classId: cls.id,
+    className: `${cls.gradeName}-${cls.section}`,
+    aiEnabled: cls.aiEnabled ?? true,
+    subjects: subjectRows
+      .filter((s) => s.classId === cls.id)
+      .map(({ subjectId, subjectName }) => ({ subjectId, subjectName })),
+    students: studentRows
+      .filter((s) => s.classId === cls.id)
+      .map((s) => ({
+        studentId: s.id,
+        fullName: s.fullName,
+        rollNumber: s.rollNumber,
+        pausedSubjectIds: pausedRows.filter((p) => p.studentId === s.id).map((p) => p.subjectId),
+      })),
+  }));
 }
 
 /** Recent changes to AI switches, newest first. School admin sees all; teachers see the changes they made. */

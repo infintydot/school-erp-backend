@@ -23,7 +23,7 @@ import {
   type SubjectUsage,
   type TopicCount,
 } from './ai-usage.analytics.js';
-import { listControlAudit, setClassAi, setStudentAi } from './ai-controls.js';
+import { listClassTeacherAi, listControlAudit, setClassAi, setStudentAi } from './ai-controls.js';
 import { planForecast, planView, type PlanView } from './ai-usage.owner.js';
 import {
   bucketsIn,
@@ -141,6 +141,12 @@ export class AiUsageService {
     };
   }
 
+  /** Only the window, without the plan when the range does not need it. */
+  private async onlyWindow(tenant: TenantContext, range: UsageRange): Promise<UsageWindow> {
+    if (range === 'contract') return (await this.windowFor(tenant, range)).window;
+    return usageWindow(range, localDate(this.now(), tenant.timezone), null);
+  }
+
   /** School admin: the allowance, and usage for the whole school and per class. */
   async schoolUsage(
     tenant: TenantContext,
@@ -150,18 +156,16 @@ export class AiUsageService {
     requireSchoolAdmin(actor);
     const zone = tenant.timezone;
     const { today, plan, window, contract } = await this.windowFor(tenant, range);
-    const forecast = await planForecast(this.store, plan, today);
-
-    return withTenantDb(tenant.schemaName, async (db) => {
+    const usage = withTenantDb(tenant.schemaName, async (db) => {
       const asked = inWindow(aiDoubtLogs.createdAt, window, zone);
-      const classRows = await db
+      const classQuery = db
         .select({ id: classes.id, gradeName: classes.gradeName, section: classes.section })
         .from(classes)
         .orderBy(asc(classes.gradeName), asc(classes.section));
-      const controls = await db
+      const controlQuery = db
         .select({ classId: aiClassControls.classId, enabled: aiClassControls.aiEnabled })
         .from(aiClassControls);
-      const questionRows = await db
+      const questionQuery = db
         .select({
           classId: aiDoubtLogs.classId,
           questions: sql<number>`count(*)::int`,
@@ -172,22 +176,34 @@ export class AiUsageService {
         .groupBy(aiDoubtLogs.classId);
       const creditsIn = (range: UsageWindow) =>
         sql<number>`coalesce(sum(${aiUsageEvents.credits}) FILTER (WHERE ${inWindow(aiUsageEvents.createdAt, range, zone)}), 0)::int`;
-      const creditRows = await db
+      const creditQuery = db
         .select({ classId: aiUsageEvents.classId, credits: creditsIn(window), contractCredits: creditsIn(contract) })
         .from(aiUsageEvents)
         .groupBy(aiUsageEvents.classId);
-      const topicRows = await db
+      const topicQuery = db
         .select({ key: aiDoubtLogs.classId, topic: aiDoubtLogs.chapter, count: sql<number>`count(*)::int` })
         .from(aiDoubtLogs)
         .where(asked)
         .groupBy(aiDoubtLogs.classId, aiDoubtLogs.chapter);
-      const [overall] = await db
+      const overallQuery = db
         .select({
           questions: sql<number>`count(*)::int`,
           askingStudents: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int`,
         })
         .from(aiDoubtLogs)
         .where(asked);
+      const [classRows, controls, questionRows, creditRows, topicRows, [overall], trend, bySubject, topics] =
+        await Promise.all([
+          classQuery,
+          controlQuery,
+          questionQuery,
+          creditQuery,
+          topicQuery,
+          overallQuery,
+          usageTrend(db, window, zone),
+          usageBySubject(db, window, zone),
+          topTopics(db, window, zone, CHART_TOPICS),
+        ]);
 
       const enabledByClass = new Map(controls.map((c) => [c.classId, c.enabled]));
       const questionsByClass = new Map(questionRows.map((r) => [r.classId, r]));
@@ -197,14 +213,13 @@ export class AiUsageService {
       return {
         window,
         plan: plan ? planView(plan, today) : null,
-        forecast,
         totals: {
           questions: overall?.questions ?? 0,
           askingStudents: overall?.askingStudents ?? 0,
           credits: creditRows.reduce((sum, r) => sum + r.credits, 0),
           unassignedCredits: creditsByClass.get(null)?.credits ?? 0,
         },
-        trend: await usageTrend(db, window, zone),
+        trend,
         classes: classRows.map((cls) => {
           const q = questionsByClass.get(cls.id);
           const c = creditsByClass.get(cls.id);
@@ -222,10 +237,12 @@ export class AiUsageService {
             topTopics: topN(topicsByClass.get(cls.id) ?? new Map(), ROW_TOPICS),
           };
         }),
-        subjects: await usageBySubject(db, window, zone),
-        topics: await topTopics(db, window, zone, CHART_TOPICS),
+        subjects: bySubject,
+        topics,
       };
     });
+    const [view, forecast] = await Promise.all([usage, planForecast(this.store, plan, today)]);
+    return { ...view, forecast };
   }
 
   /** School admin: one class in detail. */
@@ -237,25 +254,32 @@ export class AiUsageService {
   ): Promise<SchoolClassUsageView> {
     requireSchoolAdmin(actor);
     const zone = tenant.timezone;
-    const { window } = await this.windowFor(tenant, range);
+    const window = await this.onlyWindow(tenant, range);
 
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [cls] = await db
+      const classQuery = db
         .select({ gradeName: classes.gradeName, section: classes.section })
         .from(classes)
         .where(eq(classes.id, classId))
         .limit(1);
-      if (!cls) throw new NotFoundError('Class not found');
       const filters = { questions: eq(aiDoubtLogs.classId, classId), credits: eq(aiUsageEvents.classId, classId) };
-      const [roll] = await db
+      const rollQuery = db
         .select({ n: sql<number>`count(*)::int` })
         .from(students)
         .where(and(eq(students.classId, classId), eq(students.status, 'active')));
-      const [asking] = await db
+      const askingQuery = db
         .select({ n: sql<number>`count(distinct ${aiDoubtLogs.studentId})::int` })
         .from(aiDoubtLogs)
         .where(and(filters.questions, inWindow(aiDoubtLogs.createdAt, window, zone)));
-      const trend = await usageTrend(db, window, zone, filters);
+      const [[cls], [roll], [asking], trend, bySubject, topics] = await Promise.all([
+        classQuery,
+        rollQuery,
+        askingQuery,
+        usageTrend(db, window, zone, filters),
+        usageBySubject(db, window, zone, filters),
+        topTopics(db, window, zone, CHART_TOPICS, filters.questions),
+      ]);
+      if (!cls) throw new NotFoundError('Class not found');
       return {
         classId,
         className: `${cls.gradeName}-${cls.section}`,
@@ -267,8 +291,8 @@ export class AiUsageService {
           students: roll?.n ?? 0,
         },
         trend,
-        subjects: await usageBySubject(db, window, zone, filters),
-        topics: await topTopics(db, window, zone, CHART_TOPICS, filters.questions),
+        subjects: bySubject,
+        topics,
       };
     });
   }
@@ -299,6 +323,11 @@ export class AiUsageService {
     );
   }
 
+  /** The switches a class teacher manages: their own class only. */
+  async classTeacherAi(tenant: TenantContext, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, (db) => listClassTeacherAi(db, actor));
+  }
+
   async audit(tenant: TenantContext, actor: TeachersActor) {
     return withTenantDb(tenant.schemaName, (db) => listControlAudit(db, actor));
   }
@@ -314,11 +343,13 @@ export class AiUsageService {
     options: { range?: UsageRange; classId?: string } = {},
   ): Promise<TeacherSubjectUsageView> {
     const zone = tenant.timezone;
-    const { window } = await this.windowFor(tenant, options.range ?? 'contract');
+    const window = await this.onlyWindow(tenant, options.range ?? 'contract');
 
     return withTenantDb(tenant.schemaName, async (db) => {
-      const subjectName = await loadSubjectName(db, subjectId);
-      const taught = await taughtClasses(db, actor, subjectId);
+      const [subjectName, taught] = await Promise.all([
+        loadSubjectName(db, subjectId),
+        taughtClasses(db, actor, subjectId),
+      ]);
       if (options.classId && !taught.some((c) => c.classId === options.classId)) {
         throw new ForbiddenError('You do not teach this subject in that class');
       }
@@ -336,7 +367,7 @@ export class AiUsageService {
         };
       }
 
-      const studentRows = await db
+      const studentQuery = db
         .select({
           id: students.id,
           fullName: students.fullName,
@@ -346,18 +377,18 @@ export class AiUsageService {
         .from(students)
         .where(and(inArray(students.classId, classIds), eq(students.status, 'active')))
         .orderBy(asc(students.fullName));
-      const classControlRows = await db
+      const classControlQuery = db
         .select({ classId: aiClassControls.classId, enabled: aiClassControls.aiEnabled })
         .from(aiClassControls)
         .where(inArray(aiClassControls.classId, classIds));
-      const studentControlRows = await db
+      const studentControlQuery = db
         .select({ studentId: aiStudentControls.studentId, enabled: aiStudentControls.aiEnabled })
         .from(aiStudentControls)
         .where(eq(aiStudentControls.subjectId, subjectId));
 
       const taughtHere = and(eq(aiDoubtLogs.subjectId, subjectId), inArray(aiDoubtLogs.classId, classIds));
       const asked = and(taughtHere, inWindow(aiDoubtLogs.createdAt, window, zone));
-      const questionRows = await db
+      const questionQuery = db
         .select({
           studentId: aiDoubtLogs.studentId,
           questions: sql<number>`count(*)::int`,
@@ -366,11 +397,21 @@ export class AiUsageService {
         .from(aiDoubtLogs)
         .where(asked)
         .groupBy(aiDoubtLogs.studentId);
-      const topicRows = await db
+      const topicQuery = db
         .select({ key: aiDoubtLogs.studentId, topic: aiDoubtLogs.chapter, count: sql<number>`count(*)::int` })
         .from(aiDoubtLogs)
         .where(asked)
         .groupBy(aiDoubtLogs.studentId, aiDoubtLogs.chapter);
+      const [studentRows, classControlRows, studentControlRows, questionRows, topicRows, trend, topics] =
+        await Promise.all([
+          studentQuery,
+          classControlQuery,
+          studentControlQuery,
+          questionQuery,
+          topicQuery,
+          questionsByBucket(db, window, zone, taughtHere),
+          topTopics(db, window, zone, CHART_TOPICS, taughtHere),
+        ]);
 
       const classNames = new Map(shown.map((c) => [c.classId, c.className]));
       const classEnabled = new Map(classControlRows.map((c) => [c.classId, c.enabled]));
@@ -387,8 +428,8 @@ export class AiUsageService {
           askingStudents: questionRows.length,
           students: studentRows.length,
         },
-        trend: await questionsByBucket(db, window, zone, taughtHere),
-        topics: await topTopics(db, window, zone, CHART_TOPICS, taughtHere),
+        trend,
+        topics,
         students: studentRows.map((s) => {
           const q = questionsByStudent.get(s.id);
           return {
@@ -416,17 +457,21 @@ export class AiUsageService {
     range: UsageRange = 'contract',
   ): Promise<TeacherStudentUsageView> {
     const zone = tenant.timezone;
-    const { window } = await this.windowFor(tenant, range);
+    const window = await this.onlyWindow(tenant, range);
 
     return withTenantDb(tenant.schemaName, async (db) => {
-      await loadSubjectName(db, subjectId);
-      const [student] = await db
+      const studentQuery = db
         .select({ fullName: students.fullName, classId: students.classId })
         .from(students)
         .where(eq(students.id, studentId))
         .limit(1);
+      const [, [student], taught] = await Promise.all([
+        loadSubjectName(db, subjectId),
+        studentQuery,
+        taughtClasses(db, actor, subjectId),
+      ]);
       if (!student) throw new NotFoundError('Student not found');
-      const cls = (await taughtClasses(db, actor, subjectId)).find((c) => c.classId === student.classId);
+      const cls = taught.find((c) => c.classId === student.classId);
       if (!cls) throw new ForbiddenError('You can only see students in subjects you teach');
 
       const theirs = and(
@@ -434,7 +479,10 @@ export class AiUsageService {
         eq(aiDoubtLogs.studentId, studentId),
         eq(aiDoubtLogs.classId, cls.classId),
       );
-      const trend = await questionsByBucket(db, window, zone, theirs);
+      const [trend, topics] = await Promise.all([
+        questionsByBucket(db, window, zone, theirs),
+        topTopics(db, window, zone, CHART_TOPICS, theirs),
+      ]);
       return {
         studentId,
         fullName: student.fullName,
@@ -442,7 +490,7 @@ export class AiUsageService {
         window,
         questions: trend.reduce((sum, p) => sum + p.questions, 0),
         trend,
-        topics: await topTopics(db, window, zone, CHART_TOPICS, theirs),
+        topics,
       };
     });
   }
@@ -454,8 +502,10 @@ async function usageTrend(
   timeZone: string,
   filters: { questions?: SQL; credits?: SQL } = {},
 ): Promise<TrendPoint[]> {
-  const questions = await questionsByBucket(db, window, timeZone, filters.questions);
-  const credits = await creditsByBucket(db, window, timeZone, filters.credits);
+  const [questions, credits] = await Promise.all([
+    questionsByBucket(db, window, timeZone, filters.questions),
+    creditsByBucket(db, window, timeZone, filters.credits),
+  ]);
   return questions.map((point) => ({ ...point, credits: credits.get(point.date) ?? 0 }));
 }
 

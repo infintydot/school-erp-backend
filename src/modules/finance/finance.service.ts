@@ -888,7 +888,8 @@ export class PgFinanceService implements FinanceService {
         .from(feePayments)
         .innerJoin(studentFeeLedgers, eq(feePayments.ledgerId, studentFeeLedgers.id))
         .innerJoin(students, eq(feePayments.studentId, students.id))
-        .where(eq(feePayments.receiptNumber, receiptNumber))
+        // An order gets its number when it starts. It is a receipt only once the money has arrived.
+        .where(and(eq(feePayments.receiptNumber, receiptNumber), inArray(feePayments.status, ['captured', 'refunded'])))
         .limit(1);
 
       if (!row) throw new NotFoundError('Digital receipt not found');

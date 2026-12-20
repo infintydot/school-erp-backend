@@ -19,10 +19,12 @@ import {
   ForbiddenError,
   NotFoundError,
 } from '../../lib/errors.js';
+import { pgErrorCode } from '../../lib/pg-errors.js';
 import type {
   ProvisionedCredential,
   SchoolMasterService,
 } from '../school-master/school-master.service.js';
+import { assertMayGiveRoles, syncTeacherRoles, type RoleGiver } from '../school-master/staff-roles.js';
 import type {
   BulkStaffImportInput,
   BulkStudentsImportInput,
@@ -110,9 +112,8 @@ export interface BulkStudentsImportResult {
   }>;
 }
 
-export interface OnboardingActor {
+export interface OnboardingActor extends RoleGiver {
   userId: string;
-  effectiveRoles: readonly Role[];
 }
 
 export interface OnboardingService {
@@ -153,6 +154,7 @@ export interface OnboardingService {
   bulkImportStaff(
     tenant: TenantContext,
     input: BulkStaffImportInput,
+    actor: RoleGiver,
   ): Promise<BulkStaffImportResult>;
   bulkImportStudents(
     tenant: TenantContext,
@@ -192,6 +194,7 @@ export class PgOnboardingService implements OnboardingService {
     if (input.targetType === 'staff' && !isAdmin) {
       throw new ForbiddenError('Only School Admins can generate staff invite links');
     }
+    if (input.targetType === 'staff') assertMayGiveRoles(actor, input.defaultRole ?? 'SUBJECT_TEACHER');
 
     const code = generateInviteCode(input.targetType);
     const expiresAt = new Date(Date.now() + input.expiresInDays * 24 * 60 * 60 * 1000);
@@ -527,6 +530,7 @@ export class PgOnboardingService implements OnboardingService {
         const primaryRole = (input.primaryRole ??
           (typeof p.primaryRole === 'string' ? p.primaryRole : 'SUBJECT_TEACHER')) as Role;
         const secondaryRoles = (input.secondaryRoles ?? []).filter((r) => r !== primaryRole);
+        assertMayGiveRoles(actor, primaryRole, secondaryRoles);
         const employeeCode =
           input.employeeCode ??
           (typeof p.employeeCode === 'string' && p.employeeCode.trim()
@@ -561,10 +565,16 @@ export class PgOnboardingService implements OnboardingService {
             .returning({ id: staffProfiles.id });
 
           if (primaryRole === 'CLASS_TEACHER' && finalClassId && createdStaff) {
+            const [previous] = await db
+              .select({ staffId: classes.classTeacherStaffId })
+              .from(classes)
+              .where(eq(classes.id, finalClassId))
+              .for('update');
             await db
               .update(classes)
               .set({ classTeacherStaffId: createdStaff.id, updatedAt: new Date() })
               .where(eq(classes.id, finalClassId));
+            await syncTeacherRoles(db, tenant.id, [previous?.staffId]);
           }
 
           const [updated] = await db
@@ -671,7 +681,7 @@ export class PgOnboardingService implements OnboardingService {
           // Best-effort compensating rollback
         }
       }
-      const code = (err as { code?: string })?.code;
+      const code = pgErrorCode(err);
       if (code === '23505') {
         throw new ConflictError(
           'A record with this email, employee code, or admission number already exists',
@@ -707,6 +717,7 @@ export class PgOnboardingService implements OnboardingService {
   async bulkImportStaff(
     tenant: TenantContext,
     input: BulkStaffImportInput,
+    actor: RoleGiver,
   ): Promise<BulkStaffImportResult> {
     const created: BulkStaffImportResult['created'] = [];
     const errors: BulkStaffImportResult['errors'] = [];
@@ -715,7 +726,7 @@ export class PgOnboardingService implements OnboardingService {
       const row = input.rows[i]!;
       const rowNumber = i + 1;
       try {
-        const res = await this.schoolMasterService.createStaff(tenant, row);
+        const res = await this.schoolMasterService.createStaff(tenant, row, actor);
         created.push({
           rowNumber,
           employeeCode: res.staff.employeeCode,

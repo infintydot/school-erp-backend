@@ -61,6 +61,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const invite = await service.createInvite(tenant, body, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(toDto(onboardingInviteDto, invite)), 201);
   });
@@ -71,6 +72,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const list = await service.listInvites(tenant, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(toDtoList(onboardingInviteDto, list)), 200);
   });
@@ -82,6 +84,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const revoked = await service.revokeInvite(tenant, inviteId, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(toDto(onboardingInviteDto, revoked)), 200);
   });
@@ -104,6 +107,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const rows = await service.listRequests(tenant, query, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(toDtoList(onboardingRequestDto, rows)), 200);
   });
@@ -116,6 +120,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const updated = await service.reviewRequest(tenant, requestId, body, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(toDto(onboardingRequestDto, updated)), 200);
   });
@@ -127,6 +132,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     const result = await service.bulkApproveRequests(tenant, body.requestIds, {
       userId: user.id,
       effectiveRoles: user.effectiveRoles,
+      departmentPermissions: user.departmentPermissions,
     });
     return c.json(okResponse(result), 200);
   });
@@ -139,7 +145,7 @@ export function createOnboardingRoutes(service: OnboardingService): Hono<AppEnv>
     async (c) => {
       const tenant = c.get('tenant')!;
       const body = bulkStaffImportSchema.parse(await c.req.json());
-      const result = await service.bulkImportStaff(tenant, body);
+      const result = await service.bulkImportStaff(tenant, body, c.get('authUser')!);
       return c.json(okResponse(result), 200);
     },
   );

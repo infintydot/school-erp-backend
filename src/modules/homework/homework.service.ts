@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, count, desc, eq, exists, inArray, isNotNull, or, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, exists, inArray, isNotNull, or, sql, type SQL } from 'drizzle-orm';
 import { hasPermission, type Role } from '../../auth/roles.js';
 import {
   classes,
@@ -500,8 +500,7 @@ export class PgHomeworkService implements HomeworkService {
             ),
       );
 
-      const [totalRow] = await db.select({ total: count() }).from(homeworkAssignments).where(where);
-      const rows = await db
+      const pageQuery = db
         .select({
           homework: homeworkAssignments,
           gradeName: classes.gradeName,
@@ -519,27 +518,32 @@ export class PgHomeworkService implements HomeworkService {
         )
         .limit(query.pageSize)
         .offset((query.page - 1) * query.pageSize);
+      const [[totalRow], rows] = await Promise.all([
+        db.select({ total: count() }).from(homeworkAssignments).where(where),
+        pageQuery,
+      ]);
 
       const homeworkIds = rows.map((row) => row.homework.id);
       const classIds = [...new Set(rows.map((row) => row.homework.classId))];
-      const statusCounts = homeworkIds.length
-        ? await db
-            .select({
-              homeworkId: homeworkSubmissions.homeworkId,
-              status: homeworkSubmissions.status,
-              total: count(),
-            })
-            .from(homeworkSubmissions)
-            .where(inArray(homeworkSubmissions.homeworkId, homeworkIds))
-            .groupBy(homeworkSubmissions.homeworkId, homeworkSubmissions.status)
-        : [];
-      const classSizes = classIds.length
-        ? await db
-            .select({ classId: students.classId, total: count() })
-            .from(students)
-            .where(and(inArray(students.classId, classIds), eq(students.status, 'active')))
-            .groupBy(students.classId)
-        : [];
+      const [statusCounts, classSizes] =
+        homeworkIds.length > 0
+          ? await Promise.all([
+              db
+                .select({
+                  homeworkId: homeworkSubmissions.homeworkId,
+                  status: homeworkSubmissions.status,
+                  total: count(),
+                })
+                .from(homeworkSubmissions)
+                .where(inArray(homeworkSubmissions.homeworkId, homeworkIds))
+                .groupBy(homeworkSubmissions.homeworkId, homeworkSubmissions.status),
+              db
+                .select({ classId: students.classId, total: count() })
+                .from(students)
+                .where(and(inArray(students.classId, classIds), eq(students.status, 'active')))
+                .groupBy(students.classId),
+            ])
+          : [[], []];
 
       const items = rows.map(({ homework, ...labels }) => {
         const countOf = (...statuses: SubmissionStatus[]) =>
@@ -566,7 +570,7 @@ export class PgHomeworkService implements HomeworkService {
   async getHomework(tenant: TenantContext, homeworkId: string, actor: HomeworkActor) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const { homework, canReview } = await this.requireHomeworkAccess(db, homeworkId, actor);
-      const [labels] = await db
+      const labelsQuery = db
         .select({
           gradeName: classes.gradeName,
           section: classes.section,
@@ -578,7 +582,7 @@ export class PgHomeworkService implements HomeworkService {
         .limit(1);
 
       // The current class list, plus anyone who submitted and has since moved or left.
-      const rows = await db
+      const rowsQuery = db
         .select({ student: students, submission: homeworkSubmissions })
         .from(students)
         .leftJoin(homeworkSubmissions, this.ownSubmission(homework.id, students.id))
@@ -589,6 +593,7 @@ export class PgHomeworkService implements HomeworkService {
           ),
         )
         .orderBy(asc(students.fullName));
+      const [[labels], rows] = await Promise.all([labelsQuery, rowsQuery]);
 
       return {
         homework: this.toSummary(homework, labels!),
@@ -783,8 +788,8 @@ export class PgHomeworkService implements HomeworkService {
 
   private async isAssignedTeacher(
     db: TenantDb,
-    classId: string,
-    subjectId: string,
+    classId: string | SQL,
+    subjectId: string | SQL,
     authUserId: string,
   ): Promise<boolean> {
     const [row] = await db
@@ -805,13 +810,17 @@ export class PgHomeworkService implements HomeworkService {
 
   /** Who may open student work, and who may also mark it. */
   private async requireHomeworkAccess(db: TenantDb, homeworkId: string, actor: HomeworkActor) {
-    const homework = await this.requireHomework(db, homeworkId);
-    const isAssigned = await this.isAssignedTeacher(
-      db,
-      homework.classId,
-      homework.subjectId,
-      actor.userId,
-    );
+    const ofHomework = (column: typeof homeworkAssignments.classId | typeof homeworkAssignments.subjectId) =>
+      sql`(${db.select({ id: column }).from(homeworkAssignments).where(eq(homeworkAssignments.id, homeworkId))})`;
+    const [homework, isAssigned] = await Promise.all([
+      this.requireHomework(db, homeworkId),
+      this.isAssignedTeacher(
+        db,
+        ofHomework(homeworkAssignments.classId),
+        ofHomework(homeworkAssignments.subjectId),
+        actor.userId,
+      ),
+    ]);
     if (!isAssigned && !managesAllHomework(actor)) {
       throw new ForbiddenError('You can only open homework for a class and subject you teach');
     }

@@ -100,21 +100,23 @@ async function loadStudentContext(db: TenantDb, studentAuthUserId: string, subje
   if (!student) throw new ForbiddenError('Only students can use the doubt helper');
   if (!student.classId) throw new BadRequestError('You are not assigned to a class yet');
 
-  const [subject] = await db.select({ name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1);
+  const [[subject], [assignment], [cls]] = await Promise.all([
+    db.select({ name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1),
+    db
+      .select({ staffId: subjectTeacherAssignments.staffId })
+      .from(subjectTeacherAssignments)
+      .where(
+        and(eq(subjectTeacherAssignments.classId, student.classId), eq(subjectTeacherAssignments.subjectId, subjectId)),
+      )
+      .limit(1),
+    db
+      .select({ name: classes.gradeName, section: classes.section })
+      .from(classes)
+      .where(eq(classes.id, student.classId))
+      .limit(1),
+  ]);
   if (!subject) throw new NotFoundError('Subject not found');
-
-  const [assignment] = await db
-    .select({ staffId: subjectTeacherAssignments.staffId })
-    .from(subjectTeacherAssignments)
-    .where(and(eq(subjectTeacherAssignments.classId, student.classId), eq(subjectTeacherAssignments.subjectId, subjectId)))
-    .limit(1);
   if (!assignment) throw new ForbiddenError('This subject is not taught in your class');
-
-  const [cls] = await db
-    .select({ name: classes.gradeName, section: classes.section })
-    .from(classes)
-    .where(eq(classes.id, student.classId))
-    .limit(1);
   return {
     id: student.id,
     classId: student.classId,
@@ -168,20 +170,18 @@ export class PgDoubtChatService implements DoubtChatService {
 
   async getHistory(tenant: TenantContext, studentAuthUserId: string, subjectId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const ctx = await loadStudentContext(db, studentAuthUserId, subjectId);
-      const [session] = await db
-        .select({ id: aiChatSessions.id })
-        .from(aiChatSessions)
-        .where(and(eq(aiChatSessions.studentId, ctx.id), eq(aiChatSessions.subjectId, subjectId)))
-        .limit(1);
-      if (!session) return [];
-      const rows = await db
-        .select()
-        .from(aiChatMessages)
-        .where(eq(aiChatMessages.sessionId, session.id))
-        .orderBy(desc(aiChatMessages.createdAt))
-        .limit(HISTORY_VIEW_LIMIT);
-      return rows.reverse().map(toMessageView);
+      const [, rows] = await Promise.all([
+        loadStudentContext(db, studentAuthUserId, subjectId),
+        db
+          .select({ message: aiChatMessages })
+          .from(aiChatMessages)
+          .innerJoin(aiChatSessions, eq(aiChatSessions.id, aiChatMessages.sessionId))
+          .innerJoin(students, eq(students.id, aiChatSessions.studentId))
+          .where(and(eq(students.authUserId, studentAuthUserId), eq(aiChatSessions.subjectId, subjectId)))
+          .orderBy(desc(aiChatMessages.createdAt))
+          .limit(HISTORY_VIEW_LIMIT),
+      ]);
+      return rows.reverse().map((row) => toMessageView(row.message));
     });
   }
 

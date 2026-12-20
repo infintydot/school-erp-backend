@@ -617,6 +617,47 @@ describe('Phase 7: Tier 2B Finance, UPI Reconciliation, HR/Payroll, Inventory & 
       ).status,
     ).toBe(201);
 
+    // A phone that reports no speed or heading, and a bus standing still, are both accepted
+    for (const body of [
+      { latitude: 12.5, longitude: 79.5 },
+      { latitude: 12.5, longitude: 79.5, speedKmh: 0 },
+    ]) {
+      const res = await app.request(`/api/v1/transport/routes/${ROUTE_ID}/gps`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    // A ping without a position is rejected
+    expect(
+      (
+        await app.request(`/api/v1/transport/routes/${ROUTE_ID}/gps`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ speedKmh: 20 }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Stops can be saved by name, without made-up coordinates
+    const routeRes = await app.request('/api/v1/transport/routes', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        routeCode: 'BUS-02',
+        routeName: 'LB Road',
+        vehicleNumber: 'TN09AB1235',
+        driverName: 'Kumar',
+        driverPhone: '+919999999999',
+        stops: [{ name: 'Adyar Signal', seq: 1, etaMinutes: 10 }],
+      }),
+    });
+    expect(routeRes.status).toBe(201);
+    const routeBody = (await routeRes.json()) as { data: { stops: unknown[] } };
+    expect(routeBody.data.stops).toEqual([{ name: 'Adyar Signal', seq: 1, etaMinutes: 10 }]);
+
     expect(
       (await app.request(`/api/v1/parent/children/${STUDENT_ID}/bus-live`, { headers: parentHeaders })).status,
     ).toBe(200);

@@ -54,6 +54,7 @@ export const generatePayrollSchema = z.object({
   lopDays: z.number().int().min(0).max(31).default(0),
   grossMinorUnits: z.number().int().min(0),
   pfPercentage: z.number().min(0).max(25).default(12),
+  // Full total including ESI and tax. The server raises it to the saved ESI + tax when it is lower.
   otherDeductionsMinorUnits: z.number().int().min(0).default(0),
   markAsPaid: z.boolean().default(false),
 });
@@ -92,8 +93,9 @@ export const adjustInventorySchema = z.object({
 export const busStopSchema = z.object({
   name: z.string().trim().min(2).max(120),
   seq: z.number().int().min(1),
-  lat: z.number().min(-90).max(90),
-  lng: z.number().min(-180).max(180),
+  // Left out when the stop has not been located on a map.
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
   etaMinutes: z.number().int().min(0).max(300),
 });
 

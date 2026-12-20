@@ -4,6 +4,7 @@ import { AiUsageService } from './modules/ai-usage/ai-usage.service.js';
 import { PgAiUsageStore } from './modules/ai-usage/ai-usage.store.js';
 import { Scalar } from '@scalar/hono-api-reference';
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import {
   createBetterAuth,
@@ -11,6 +12,7 @@ import {
   type BetterAuthInstance,
   type SessionResolver,
 } from './auth/auth.js';
+import { CachedSessionResolver } from './auth/session-cache.js';
 import type { Env } from './config/env.js';
 import { checkDbHealth as defaultCheckDbHealth } from './db/client.js';
 import { PgTenantRepository, type TenantRepository } from './db/tenant/tenant-lookup.js';
@@ -57,6 +59,7 @@ import {
   PgTeachersService,
   type TeachersService,
 } from './modules/teachers/teachers.service.js';
+import { PgTimetableService, type TimetableService } from './modules/timetable/timetable.service.js';
 import { createHealthRoutes } from './routes/health.routes.js';
 import { createApiV1Routes } from './routes/index.js';
 import { PgAiSettingsService, type AiSettingsService } from './modules/ai-doubts/ai-settings.service.js';
@@ -69,6 +72,7 @@ export interface CreateAppDeps {
   tenantRepository?: TenantRepository;
   superAdminService?: SuperAdminService;
   schoolMasterService?: SchoolMasterService;
+  timetableService?: TimetableService;
   teachersService?: TeachersService;
   portalsService?: PortalsService;
   homeworkService?: HomeworkService;
@@ -104,6 +108,7 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
     deps.schoolMasterService ?? new PgSchoolMasterService(undefined, objectStorageService);
   const staffDocumentsService =
     deps.staffDocumentsService ?? new PgStaffDocumentsService(objectStorageService);
+  const timetableService = deps.timetableService ?? new PgTimetableService();
   const teachersService = deps.teachersService ?? new PgTeachersService();
   const portalsService = deps.portalsService ?? new PgPortalsService();
   const homeworkService = deps.homeworkService ?? new PgHomeworkService(objectStorageService);
@@ -120,14 +125,17 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
     deps.onboardingService ?? new PgOnboardingService(schoolMasterService);
   const checkDbHealth = deps.checkDbHealth ?? defaultCheckDbHealth;
   const auth = deps.auth ?? (deps.sessionResolver ? undefined : createBetterAuth(env));
-  const sessionResolver =
-    deps.sessionResolver ?? (auth ? createBetterAuthSessionResolver(auth) : { getSession: async () => null });
+  const sessionCache = auth ? new CachedSessionResolver(createBetterAuthSessionResolver(auth)) : undefined;
+  const sessionResolver = deps.sessionResolver ?? sessionCache ?? { getSession: async () => null };
 
   // 1. Request ID & structured Pino logging
   app.use('*', requestContextMiddleware());
 
   // 2. Enterprise Security Headers
   app.use('*', securityHeadersMiddleware(env.NODE_ENV === 'production'));
+
+  // 2b. Lists shrink to about a fifth, which matters on a phone connection.
+  app.use('/api/*', compress());
 
   // 3. Strict CORS (supports credentials for HttpOnly cookies)
   app.use(
@@ -165,7 +173,7 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       '/docs',
       Scalar({
         url: '/openapi.json',
-        pageTitle: 'Smart School ERP — API Reference',
+        pageTitle: 'Schoster API Reference',
         theme: 'kepler',
       }),
     );
@@ -183,7 +191,12 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       }),
     );
 
-    app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw));
+    app.on(['GET', 'POST'], '/api/auth/*', async (c) => {
+      const response = await auth.handler(c.req.raw);
+      // Signing out, changing a password and similar must not leave a remembered session behind.
+      if (c.req.method === 'POST' && !c.req.path.includes('/sign-in/')) sessionCache?.clear();
+      return response;
+    });
   }
 
   // 6. Session Hydration & Global API Rate Limiting for /api/v1/*
@@ -210,6 +223,7 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       tenantRepository,
       superAdminService,
       schoolMasterService,
+      timetableService,
       teachersService,
       portalsService,
       homeworkService,
