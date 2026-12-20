@@ -75,6 +75,23 @@ const sessionResolver: SessionResolver = {
         session: { id: 's-ct', expiresAt: new Date(Date.now() + 3_600_000) },
       };
     }
+    const otherRole = ({ student: 'STUDENT', parent: 'PARENT', coordinator: 'ACADEMIC_COORDINATOR' } as const)[token ?? ''];
+    if (otherRole) {
+      return {
+        user: {
+          id: `u-${token}`,
+          email: `${token}@school.test`,
+          name: otherRole,
+          image: null,
+          role: otherRole,
+          secondaryRoles: [],
+          effectiveRoles: getEffectiveRoles(otherRole),
+          tenantId: TENANT_ID,
+          isActive: true,
+        },
+        session: { id: `s-${token}`, expiresAt: new Date(Date.now() + 3_600_000) },
+      };
+    }
     if (token === 'dual-teacher') {
       return {
         user: {
@@ -131,6 +148,18 @@ function createMockTeachersService(): TeachersService {
     async getClassAttendance() {
       return [];
     },
+    async getAttendanceSheet(_t, classId) {
+      return {
+        classId, className: '10-A', date: '2026-07-15', taker: null,
+        canMark: true, isBackup: false, marked: false, students: [],
+      };
+    },
+    async getTeachingDay() {
+      return { date: '2026-07-15', classes: [], today: [], upcomingCovers: [] };
+    },
+    async getTeachingRoster(_t, classId, subjectId) {
+      return { classId, subjectId, className: '10-A', subjectName: 'Science', students: [] };
+    },
     async createParentBroadcast(_t, input, actor) {
       return {
         id: '10101010-1010-4010-8010-101010101010',
@@ -138,7 +167,7 @@ function createMockTeachersService(): TeachersService {
         title: input.title,
         message: input.message,
         dueDate: input.dueDate ?? null,
-        sentByUserId: actor,
+        sentByUserId: actor.userId,
         createdAt: NOW,
       };
     },
@@ -153,7 +182,7 @@ function createMockTeachersService(): TeachersService {
         category: input.category,
         rating: input.rating,
         notes: input.notes ?? null,
-        ratedByUserId: actor,
+        ratedByUserId: actor.userId,
         ratedOn: input.ratedOn,
         createdAt: NOW,
       };
@@ -436,6 +465,21 @@ describe('Phase 5: Tier 3A (Class Teacher) & Tier 3B (Subject Teacher)', () => {
     });
     expect(dualMarksRes.status).toBe(200);
 
+    cleanup();
+  });
+
+  it('keeps a class register away from students and parents', async () => {
+    const { app, cleanup } = buildTestApp();
+    const statusFor = async (session: string) =>
+      (
+        await app.request(`/api/v1/teachers/attendance?classId=${CLASS_ID}&date=2026-07-15`, {
+          headers: { 'X-Tenant-Slug': 'st-marys', 'x-test-session': session },
+        })
+      ).status;
+    expect(await statusFor('student')).toBe(403);
+    expect(await statusFor('parent')).toBe(403);
+    expect(await statusFor('class-teacher')).toBe(200);
+    expect(await statusFor('coordinator')).toBe(200);
     cleanup();
   });
 

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, sql } from 'drizzle-orm';
 import { examMarks, examSectionMarks, examSections, exams, subjects } from '../../db/schemas/tenant.schema.js';
 import type { TenantDb } from '../../db/tenant/tenant-db.js';
 
@@ -57,7 +57,7 @@ export async function buildStudentProgress(
   const conditions = [eq(examMarks.studentId, studentId)];
   if (options.publishedOnly) conditions.push(isNotNull(exams.marksPublishedAt));
 
-  const rows = await db
+  const rowsQuery = db
     .select({
       markId: examMarks.id,
       examId: exams.id,
@@ -79,23 +79,22 @@ export async function buildStudentProgress(
     .where(and(...conditions))
     .orderBy(desc(exams.examDate));
 
-  const markIds = rows.map((row) => row.markId);
-  const sectionRows =
-    markIds.length === 0
-      ? []
-      : await db
-          .select({
-            examMarkId: examSectionMarks.examMarkId,
-            sectionId: examSections.id,
-            label: examSections.label,
-            marksPerQuestion: examSections.marksPerQuestion,
-            questionCount: examSections.questionCount,
-            marksObtained: examSectionMarks.marksObtained,
-          })
-          .from(examSectionMarks)
-          .innerJoin(examSections, eq(examSectionMarks.sectionId, examSections.id))
-          .where(inArray(examSectionMarks.examMarkId, markIds))
-          .orderBy(asc(examSections.position));
+  const sectionsQuery = db
+    .select({
+      examMarkId: examSectionMarks.examMarkId,
+      sectionId: examSections.id,
+      label: examSections.label,
+      marksPerQuestion: examSections.marksPerQuestion,
+      questionCount: examSections.questionCount,
+      marksObtained: examSectionMarks.marksObtained,
+    })
+    .from(examSectionMarks)
+    .innerJoin(examSections, eq(examSectionMarks.sectionId, examSections.id))
+    .innerJoin(examMarks, eq(examSectionMarks.examMarkId, examMarks.id))
+    .innerJoin(exams, eq(examMarks.examId, exams.id))
+    .where(and(...conditions))
+    .orderBy(asc(examSections.position));
+  const [rows, sectionRows] = await Promise.all([rowsQuery, sectionsQuery]);
 
   // Rows are newest first, so the first row seen for a subject is its latest exam.
   const appeared = rows.filter((row) => !row.isAbsent);

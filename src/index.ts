@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
 import { getEnv } from './config/env.js';
-import { closeDbPools } from './db/client.js';
+import { closeDbPools, warmUpDb } from './db/client.js';
 import { logger } from './lib/logger.js';
 
 const env = getEnv();
@@ -20,8 +20,9 @@ const server = serve(
         port: info.port,
         env: env.NODE_ENV,
       },
-      'Smart School ERP backend server started',
+      'Schoster backend server started',
     );
+    void warmUpDb();
   },
 );
 

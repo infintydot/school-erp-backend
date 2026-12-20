@@ -115,10 +115,18 @@ export function createSchoolAiRoutes(service: AiUsageService): Hono<AppEnv> {
   return routes;
 }
 
-/** Subject teacher (and school admin): `/api/v1/teachers/ai/*` */
+/**
+ * `/api/v1/teachers/ai/*`. Subject teachers read usage. Only the class teacher of the
+ * student's class (or the school admin) changes a switch.
+ */
 export function createTeacherAiRoutes(service: AiUsageService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.use('*', requireTenantSession());
+
+  routes.get('/my-classes', requirePermission('ai_controls:manage'), async (c) => {
+    const tenant = c.get('tenant')!;
+    return c.json(okResponse(await service.classTeacherAi(tenant, actorOf(c))), 200);
+  });
 
   routes.get('/subjects/:subjectId', requirePermission('ai_usage:read'), async (c) => {
     const tenant = c.get('tenant')!;

@@ -44,6 +44,8 @@ import { createSuperAdminRoutes } from '../modules/super-admin/super-admin.route
 import type { SuperAdminService } from '../modules/super-admin/super-admin.service.js';
 import { createTeachersRoutes } from '../modules/teachers/teachers.routes.js';
 import type { TeachersService } from '../modules/teachers/teachers.service.js';
+import { createTimetableRoutes } from '../modules/timetable/timetable.routes.js';
+import type { TimetableService } from '../modules/timetable/timetable.service.js';
 import type { AppEnv } from '../types/hono.js';
 import { createAuthProfileRoutes } from './auth-profile.routes.js';
 import { createTenantProbeRoutes } from './tenant-probe.routes.js';
@@ -52,6 +54,7 @@ export interface ApiV1Deps {
   tenantRepository: TenantRepository;
   superAdminService: SuperAdminService;
   schoolMasterService: SchoolMasterService;
+  timetableService: TimetableService;
   teachersService: TeachersService;
   portalsService: PortalsService;
   homeworkService: HomeworkService;
@@ -99,6 +102,7 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   tenantScoped.route('/onboarding', createOnboardingRoutes(deps.onboardingService));
 
   // Tier 2A: School Master Data & Academic Core
+  tenantScoped.route('/academics/timetable', createTimetableRoutes(deps.timetableService));
   tenantScoped.route('/', createSchoolMasterRoutes(deps.schoolMasterService));
   tenantScoped.route('/staff/:staffId/documents', createStaffDocumentsRoutes(deps.staffDocumentsService));
 

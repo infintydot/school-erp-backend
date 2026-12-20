@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, gte, lte, sql } from 'drizzle-orm';
 import { hasPermission, type DepartmentKey, type Role } from '../../auth/roles.js';
 import {
   busGpsPings,
@@ -19,6 +19,7 @@ import {
 import { withTenantDb } from '../../db/tenant/tenant-db.js';
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
+import { pgErrorCode } from '../../lib/pg-errors.js';
 import type {
   AdjustInventoryInput,
   AssignStudentBusInput,
@@ -66,7 +67,7 @@ export interface LiveBusLocationView {
     driverName: string;
     driverPhone: string;
     tripStatus?: string;
-    stops: Array<{ name: string; seq: number; lat: number; lng: number; etaMinutes: number }>;
+    stops: Array<{ name: string; seq: number; lat?: number; lng?: number; etaMinutes: number }>;
   };
   pickupStopName?: string;
   dropStopName?: string;
@@ -329,15 +330,23 @@ export interface OperationsService {
   ): Promise<LiveBusLocationView>;
 }
 
+/**
+ * `esiPercentage` and `taxMinorUnits` come from the saved salary structure (0 when there is none).
+ * The requested `otherDeductionsMinorUnits` is the full total of non-LOP, non-PF deductions, ESI and tax
+ * included. The larger of the two is used, so ESI and tax are never skipped and never deducted twice.
+ */
 export function calculatePayrollDeductions(input: {
   workingDays: number;
   lopDays: number;
   grossMinorUnits: number;
   pfPercentage: number;
+  esiPercentage: number;
+  taxMinorUnits: number;
   otherDeductionsMinorUnits: number;
 }): {
   lopDeductionMinorUnits: number;
   pfDeductionMinorUnits: number;
+  otherDeductionsMinorUnits: number;
   netMinorUnits: number;
 } {
   if (input.lopDays > input.workingDays) {
@@ -347,11 +356,15 @@ export function calculatePayrollDeductions(input: {
     (input.grossMinorUnits / input.workingDays) * input.lopDays,
   );
   const pfDeductionMinorUnits = Math.round((input.grossMinorUnits * input.pfPercentage) / 100);
-  const totalDeductions =
-    lopDeductionMinorUnits + pfDeductionMinorUnits + input.otherDeductionsMinorUnits;
+  const esiDeductionMinorUnits = Math.round((input.grossMinorUnits * input.esiPercentage) / 100);
+  const otherDeductionsMinorUnits = Math.max(
+    input.otherDeductionsMinorUnits,
+    esiDeductionMinorUnits + input.taxMinorUnits,
+  );
+  const totalDeductions = lopDeductionMinorUnits + pfDeductionMinorUnits + otherDeductionsMinorUnits;
   const netMinorUnits = Math.max(0, input.grossMinorUnits - totalDeductions);
 
-  return { lopDeductionMinorUnits, pfDeductionMinorUnits, netMinorUnits };
+  return { lopDeductionMinorUnits, pfDeductionMinorUnits, otherDeductionsMinorUnits, netMinorUnits };
 }
 
 export function computeWorkingHours(
@@ -839,16 +852,26 @@ export class PgOperationsService implements OperationsService {
   // --- Payroll Runs ---
 
   async generatePayroll(tenant: TenantContext, input: GeneratePayrollInput) {
-    const calc = calculatePayrollDeductions({
-      workingDays: input.workingDays,
-      lopDays: input.lopDays,
-      grossMinorUnits: input.grossMinorUnits,
-      pfPercentage: input.pfPercentage,
-      otherDeductionsMinorUnits: input.otherDeductionsMinorUnits,
-    });
-
     try {
       return await withTenantDb(tenant.schemaName, async (db) => {
+        const [structure] = await db
+          .select({
+            esiPercentage: staffSalaryStructures.esiPercentage,
+            taxMinorUnits: staffSalaryStructures.taxMinorUnits,
+          })
+          .from(staffSalaryStructures)
+          .where(eq(staffSalaryStructures.staffId, input.staffId))
+          .limit(1);
+        const calc = calculatePayrollDeductions({
+          workingDays: input.workingDays,
+          lopDays: input.lopDays,
+          grossMinorUnits: input.grossMinorUnits,
+          pfPercentage: input.pfPercentage,
+          esiPercentage: structure?.esiPercentage ?? 0,
+          taxMinorUnits: structure?.taxMinorUnits ?? 0,
+          otherDeductionsMinorUnits: input.otherDeductionsMinorUnits,
+        });
+
         const now = new Date();
         const [created] = await db
           .insert(payrollRuns)
@@ -860,7 +883,7 @@ export class PgOperationsService implements OperationsService {
             grossMinorUnits: input.grossMinorUnits,
             lopDeductionMinorUnits: calc.lopDeductionMinorUnits,
             pfDeductionMinorUnits: calc.pfDeductionMinorUnits,
-            otherDeductionsMinorUnits: input.otherDeductionsMinorUnits,
+            otherDeductionsMinorUnits: calc.otherDeductionsMinorUnits,
             netMinorUnits: calc.netMinorUnits,
             status: input.markAsPaid ? 'paid' : 'finalized',
             payslipNumber: generatePayslipNumber(input.payMonth),
@@ -870,7 +893,7 @@ export class PgOperationsService implements OperationsService {
         return created!;
       });
     } catch (err) {
-      if ((err as { code?: string })?.code === '23505') {
+      if (pgErrorCode(err) === '23505') {
         throw new ConflictError(`Payroll already generated for this staff member for ${input.payMonth}`);
       }
       throw err;
@@ -1085,7 +1108,7 @@ export class PgOperationsService implements OperationsService {
         return created!;
       });
     } catch (err) {
-      if ((err as { code?: string })?.code === '23505') {
+      if (pgErrorCode(err) === '23505') {
         throw new ConflictError(`Inventory SKU '${input.sku}' already exists`);
       }
       throw err;
@@ -1278,7 +1301,7 @@ export class PgOperationsService implements OperationsService {
         return created!;
       });
     } catch (err) {
-      if ((err as { code?: string })?.code === '23505') {
+      if (pgErrorCode(err) === '23505') {
         throw new ConflictError(`Bus route code '${input.routeCode}' already exists`);
       }
       throw err;
@@ -1444,90 +1467,79 @@ export class PgOperationsService implements OperationsService {
     driverAuthUserId: string,
   ): Promise<DriverRouteView[]> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      let routes = await db
-        .select()
-        .from(busRoutes)
-        .where(eq(busRoutes.driverAuthUserId, driverAuthUserId))
-        .orderBy(asc(busRoutes.routeCode));
-
-      // Fallback: match by staff profile if linked via driverStaffId
-      if (routes.length === 0) {
-        const [driverStaff] = await db
-          .select({ id: staffProfiles.id })
-          .from(staffProfiles)
+      const [byLogin, byStaff] = await Promise.all([
+        db
+          .select()
+          .from(busRoutes)
+          .where(eq(busRoutes.driverAuthUserId, driverAuthUserId))
+          .orderBy(asc(busRoutes.routeCode)),
+        // Used when the route only knows the driver's staff record.
+        db
+          .select({ route: busRoutes })
+          .from(busRoutes)
+          .innerJoin(staffProfiles, eq(staffProfiles.id, busRoutes.driverStaffId))
           .where(eq(staffProfiles.authUserId, driverAuthUserId))
-          .limit(1);
-        if (driverStaff) {
-          routes = await db
-            .select()
-            .from(busRoutes)
-            .where(eq(busRoutes.driverStaffId, driverStaff.id))
-            .orderBy(asc(busRoutes.routeCode));
-        }
-      }
+          .orderBy(asc(busRoutes.routeCode)),
+      ]);
+      const routes = byLogin.length > 0 ? byLogin : byStaff.map((row) => row.route);
 
-      const results: DriverRouteView[] = [];
-      for (const route of routes) {
-        const [latestRows, assignedStudents] = await Promise.all([
-          db
-            .select()
-            .from(busGpsPings)
-            .where(eq(busGpsPings.routeId, route.id))
-            .orderBy(desc(busGpsPings.recordedAt))
-            .limit(1),
-          db
-            .select({
-              assignmentId: studentBusAssignments.id,
-              studentId: students.id,
-              studentName: students.fullName,
-              admissionNumber: students.admissionNumber,
-              parentName: students.parentName,
-              parentPhone: students.parentPhone,
-              pickupStopName: studentBusAssignments.pickupStopName,
-              dropStopName: studentBusAssignments.dropStopName,
-            })
-            .from(studentBusAssignments)
-            .innerJoin(students, eq(studentBusAssignments.studentId, students.id))
-            .where(eq(studentBusAssignments.routeId, route.id))
-            .orderBy(asc(studentBusAssignments.pickupStopName), asc(students.fullName)),
-        ]);
+      return Promise.all(
+        routes.map(async (route): Promise<DriverRouteView> => {
+          const [latestRows, assignedStudents] = await Promise.all([
+            db
+              .select()
+              .from(busGpsPings)
+              .where(eq(busGpsPings.routeId, route.id))
+              .orderBy(desc(busGpsPings.recordedAt))
+              .limit(1),
+            db
+              .select({
+                assignmentId: studentBusAssignments.id,
+                studentId: students.id,
+                studentName: students.fullName,
+                admissionNumber: students.admissionNumber,
+                parentName: students.parentName,
+                parentPhone: students.parentPhone,
+                pickupStopName: studentBusAssignments.pickupStopName,
+                dropStopName: studentBusAssignments.dropStopName,
+              })
+              .from(studentBusAssignments)
+              .innerJoin(students, eq(studentBusAssignments.studentId, students.id))
+              .where(eq(studentBusAssignments.routeId, route.id))
+              .orderBy(asc(studentBusAssignments.pickupStopName), asc(students.fullName)),
+          ]);
 
-        const latest = latestRows[0];
-        results.push({
-          route,
-          latestPosition: latest
-            ? {
-                latitude: latest.latitude,
-                longitude: latest.longitude,
-                speedKmh: latest.speedKmh,
-                heading: latest.heading,
-                recordedAt: latest.recordedAt.toISOString(),
-              }
-            : null,
-          students: assignedStudents,
-        });
-      }
-
-      return results;
+          const latest = latestRows[0];
+          return {
+            route,
+            latestPosition: latest
+              ? {
+                  latitude: latest.latitude,
+                  longitude: latest.longitude,
+                  speedKmh: latest.speedKmh,
+                  heading: latest.heading,
+                  recordedAt: latest.recordedAt.toISOString(),
+                }
+              : null,
+            students: assignedStudents,
+          };
+        }),
+      );
     });
   }
 
   async getRouteLiveLocation(tenant: TenantContext, routeId: string): Promise<LiveBusLocationView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [route] = await db
-        .select()
-        .from(busRoutes)
-        .where(eq(busRoutes.id, routeId))
-        .limit(1);
-
+      const [[route], [latest]] = await Promise.all([
+        db.select().from(busRoutes).where(eq(busRoutes.id, routeId)).limit(1),
+        db
+          .select()
+          .from(busGpsPings)
+          .where(eq(busGpsPings.routeId, routeId))
+          .orderBy(desc(busGpsPings.recordedAt))
+          .limit(1),
+      ]);
       if (!route) throw new NotFoundError('Bus route not found');
-
-      const [latest] = await db
-        .select()
-        .from(busGpsPings)
-        .where(eq(busGpsPings.routeId, routeId))
-        .orderBy(desc(busGpsPings.recordedAt))
-        .limit(1);
 
       return {
         route: {
@@ -1559,41 +1571,36 @@ export class PgOperationsService implements OperationsService {
     studentId: string,
   ): Promise<LiveBusLocationView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [child] = await db
-        .select({ id: students.id, parentAuthUserId: students.parentAuthUserId })
-        .from(students)
-        .where(eq(students.id, studentId))
-        .limit(1);
+      const ridesOn = db
+        .select({ routeId: studentBusAssignments.routeId })
+        .from(studentBusAssignments)
+        .where(eq(studentBusAssignments.studentId, studentId));
+      const [[child], [ride], [latest]] = await Promise.all([
+        db
+          .select({ id: students.id, parentAuthUserId: students.parentAuthUserId })
+          .from(students)
+          .where(eq(students.id, studentId))
+          .limit(1),
+        db
+          .select({ assignment: studentBusAssignments, route: busRoutes })
+          .from(studentBusAssignments)
+          .innerJoin(busRoutes, eq(busRoutes.id, studentBusAssignments.routeId))
+          .where(eq(studentBusAssignments.studentId, studentId))
+          .limit(1),
+        db
+          .select()
+          .from(busGpsPings)
+          .where(inArray(busGpsPings.routeId, ridesOn))
+          .orderBy(desc(busGpsPings.recordedAt))
+          .limit(1),
+      ]);
 
       if (!child) throw new NotFoundError('Student not found');
       if (child.parentAuthUserId !== parentAuthUserId) {
         throw new ForbiddenError('You can only track bus location for your own children');
       }
-
-      const [assignment] = await db
-        .select()
-        .from(studentBusAssignments)
-        .where(eq(studentBusAssignments.studentId, studentId))
-        .limit(1);
-
-      if (!assignment) {
-        throw new NotFoundError('No school bus route assigned to this student');
-      }
-
-      const [route] = await db
-        .select()
-        .from(busRoutes)
-        .where(eq(busRoutes.id, assignment.routeId))
-        .limit(1);
-
-      if (!route) throw new NotFoundError('Assigned bus route not found');
-
-      const [latest] = await db
-        .select()
-        .from(busGpsPings)
-        .where(eq(busGpsPings.routeId, route.id))
-        .orderBy(desc(busGpsPings.recordedAt))
-        .limit(1);
+      if (!ride) throw new NotFoundError('No school bus route assigned to this student');
+      const { assignment, route } = ride;
 
       return {
         route: {

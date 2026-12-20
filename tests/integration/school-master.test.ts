@@ -139,6 +139,9 @@ function createMockSchoolMasterService(): SchoolMasterService {
         recentAnnouncements: [],
       };
     },
+    async getTodayRegisters() {
+      return { date: '2026-07-13', classes: [] };
+    },
     async listAcademicYears() {
       return [
         {
@@ -224,20 +227,6 @@ function createMockSchoolMasterService(): SchoolMasterService {
     },
     async getClassTimetable() {
       return [];
-    },
-    async replaceClassTimetable(_t, classId, input) {
-      return input.slots.map((slot, idx) => ({
-        id: `88888888-8888-4888-8888-88888888880${idx}`,
-        classId,
-        subjectId: slot.subjectId,
-        staffId: slot.staffId,
-        dayOfWeek: slot.dayOfWeek,
-        periodNumber: slot.periodNumber,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-        roomNumber: slot.roomNumber ?? null,
-        createdAt: NOW,
-      }));
     },
     async listStaff() {
       return [];
@@ -338,6 +327,14 @@ describe('Phase 4: Tier 2A — School Master Data & Academic Core', () => {
     });
     expect(teacherDash.status).toBe(403);
 
+    // A class teacher edits lessons, but does not change the school's bells or rooms
+    const teacherCreateRoom = await app.request('/api/v1/academics/timetable/rooms', {
+      method: 'POST',
+      headers: { 'X-Tenant-Slug': 'st-marys', 'x-test-session': 'teacher', 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Lab 1' }),
+    });
+    expect(teacherCreateRoom.status).toBe(403);
+
     const teacherCreateClass = await app.request('/api/v1/academics/classes', {
       method: 'POST',
       headers: {
@@ -385,25 +382,6 @@ describe('Phase 4: Tier 2A — School Master Data & Academic Core', () => {
     };
     expect(staffBody.data.staff.authUserId).toBeUndefined(); // Zero-Leak DTO
     expect(staffBody.data.credential?.temporaryPassword).toBeTruthy();
-
-    const timetableRes = await app.request(`/api/v1/academics/classes/${CLASS_ID}/timetable`, {
-      method: 'PUT',
-      headers: adminHeaders,
-      body: JSON.stringify({
-        slots: [
-          {
-            subjectId: SUBJECT_ID,
-            staffId: STAFF_ID,
-            dayOfWeek: 1,
-            periodNumber: 1,
-            startTime: '09:00',
-            endTime: '09:45',
-            roomNumber: 'R-101',
-          },
-        ],
-      }),
-    });
-    expect(timetableRes.status).toBe(200);
 
     const noticeRes = await app.request('/api/v1/announcements', {
       method: 'POST',

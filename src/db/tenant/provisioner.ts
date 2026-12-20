@@ -975,6 +975,175 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
       );
     `,
   },
+  {
+    version: 14,
+    name: '0014_bell_schedules_and_timetable_clash_rules',
+    sql: `
+      -- Schools can be migrated at the same time, and the extension is shared by the whole database.
+      SELECT pg_advisory_xact_lock(hashtext('btree_gist'));
+      CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
+
+      CREATE TABLE bell_schedules (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT NOT NULL,
+        working_days SMALLINT[] NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX bell_schedules_name_uidx ON bell_schedules (lower(name));
+
+      -- period_number is NULL for breaks, lunch and assembly.
+      CREATE TABLE bell_periods (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        schedule_id UUID NOT NULL REFERENCES bell_schedules(id) ON DELETE CASCADE,
+        period_number SMALLINT,
+        label TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        CHECK (end_time > start_time)
+      );
+      CREATE UNIQUE INDEX bell_periods_number_uidx ON bell_periods (schedule_id, period_number);
+
+      ALTER TABLE classes ADD COLUMN bell_schedule_id UUID REFERENCES bell_schedules(id);
+      ALTER TABLE subject_teacher_assignments
+        ADD COLUMN weekly_periods SMALLINT CHECK (weekly_periods BETWEEN 1 AND 72);
+
+      CREATE TABLE rooms (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX rooms_name_lower_uidx ON rooms (lower(name));
+
+      -- "Room 101" and "room 101 " become one room.
+      UPDATE timetable_slots SET room_number = NULLIF(btrim(room_number), '');
+      INSERT INTO rooms (name)
+        SELECT min(room_number) FROM timetable_slots WHERE room_number IS NOT NULL GROUP BY lower(room_number);
+      UPDATE timetable_slots s SET room_number = r.name FROM rooms r WHERE lower(s.room_number) = lower(r.name);
+      ALTER TABLE timetable_slots ADD CONSTRAINT timetable_slots_room_fk
+        FOREIGN KEY (room_number) REFERENCES rooms(name) ON UPDATE CASCADE;
+
+      ALTER TABLE timetable_slots ADD COLUMN academic_year_id UUID REFERENCES academic_years(id) ON DELETE CASCADE;
+      UPDATE timetable_slots s SET academic_year_id = c.academic_year_id FROM classes c WHERE c.id = s.class_id;
+      ALTER TABLE timetable_slots ALTER COLUMN academic_year_id SET NOT NULL;
+
+      -- Clashes saved before this version are kept and listed for the school to fix.
+      -- Every later save must pass the clash rules below.
+      ALTER TABLE timetable_slots ADD COLUMN legacy_clash BOOLEAN NOT NULL DEFAULT FALSE;
+      UPDATE timetable_slots a SET legacy_clash = TRUE
+      WHERE a.start_time !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+        OR a.end_time !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+        OR a.end_time <= a.start_time
+        OR EXISTS (
+          SELECT 1 FROM timetable_slots b
+          WHERE b.id <> a.id
+            AND b.academic_year_id = a.academic_year_id
+            AND b.day_of_week = a.day_of_week
+            AND b.start_time < a.end_time
+            AND a.start_time < b.end_time
+            AND (b.class_id = a.class_id OR b.staff_id = a.staff_id OR b.room_number = a.room_number)
+        );
+
+      -- Times are compared, not period numbers, because shifts can overlap with different numbers.
+      -- Deferrable, so moving a whole day's bells is checked once at the end.
+      ALTER TABLE timetable_slots ADD CONSTRAINT timetable_class_clash EXCLUDE USING gist (
+        class_id WITH =,
+        day_of_week WITH =,
+        int4range(
+          split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+          split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+        ) WITH &&
+      ) WHERE (NOT legacy_clash) DEFERRABLE INITIALLY IMMEDIATE;
+      ALTER TABLE timetable_slots ADD CONSTRAINT timetable_teacher_clash EXCLUDE USING gist (
+        academic_year_id WITH =,
+        staff_id WITH =,
+        day_of_week WITH =,
+        int4range(
+          split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+          split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+        ) WITH &&
+      ) WHERE (NOT legacy_clash) DEFERRABLE INITIALLY IMMEDIATE;
+      ALTER TABLE timetable_slots ADD CONSTRAINT timetable_room_clash EXCLUDE USING gist (
+        academic_year_id WITH =,
+        room_number WITH =,
+        day_of_week WITH =,
+        int4range(
+          split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+          split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+        ) WITH &&
+      ) WHERE (NOT legacy_clash AND room_number IS NOT NULL) DEFERRABLE INITIALLY IMMEDIATE;
+    `,
+  },
+  {
+    version: 15,
+    name: '0015_timetable_draft',
+    sql: `
+      -- At most one row: the school's shared draft. No row means there are no unpublished changes.
+      CREATE TABLE timetable_drafts (
+        id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        started_by_auth_user_id TEXT NOT NULL
+      );
+
+      -- Same columns and clash rules as timetable_slots.
+      CREATE TABLE timetable_draft_slots (
+        LIKE timetable_slots INCLUDING DEFAULTS,
+        PRIMARY KEY (id),
+        FOREIGN KEY (academic_year_id) REFERENCES academic_years(id) ON DELETE CASCADE,
+        FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
+        FOREIGN KEY (staff_id) REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        FOREIGN KEY (room_number) REFERENCES rooms(name) ON UPDATE CASCADE,
+        UNIQUE (class_id, day_of_week, period_number),
+        CONSTRAINT timetable_draft_class_clash EXCLUDE USING gist (
+          class_id WITH =,
+          day_of_week WITH =,
+          int4range(
+            split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+            split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+          ) WITH &&
+        ) WHERE (NOT legacy_clash) DEFERRABLE INITIALLY IMMEDIATE,
+        CONSTRAINT timetable_draft_teacher_clash EXCLUDE USING gist (
+          academic_year_id WITH =,
+          staff_id WITH =,
+          day_of_week WITH =,
+          int4range(
+            split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+            split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+          ) WITH &&
+        ) WHERE (NOT legacy_clash) DEFERRABLE INITIALLY IMMEDIATE,
+        CONSTRAINT timetable_draft_room_clash EXCLUDE USING gist (
+          academic_year_id WITH =,
+          room_number WITH =,
+          day_of_week WITH =,
+          int4range(
+            split_part(start_time, ':', 1)::int * 60 + split_part(start_time, ':', 2)::int,
+            split_part(end_time, ':', 1)::int * 60 + split_part(end_time, ':', 2)::int
+          ) WITH &&
+        ) WHERE (NOT legacy_clash AND room_number IS NOT NULL) DEFERRABLE INITIALLY IMMEDIATE
+      );
+    `,
+  },
+  {
+    version: 16,
+    name: '0016_lesson_covers',
+    sql: `
+      -- Keyed by date, class and period, because publishing a timetable replaces the slot rows.
+      CREATE TABLE lesson_covers (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        cover_date DATE NOT NULL,
+        class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+        period_number SMALLINT NOT NULL,
+        absent_staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        cover_staff_id UUID NOT NULL REFERENCES staff_profiles(id) ON DELETE CASCADE,
+        assigned_by_auth_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (cover_staff_id <> absent_staff_id)
+      );
+      CREATE UNIQUE INDEX lesson_covers_lesson_uidx ON lesson_covers (cover_date, class_id, period_number);
+      CREATE INDEX lesson_covers_staff_date_idx ON lesson_covers (cover_staff_id, cover_date);
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {

@@ -70,7 +70,10 @@ export function isSubjectTeacherOf(
   );
 }
 
-/** SQL condition: the user is the class teacher of this class. */
+/**
+ * SQL condition: the user is the class teacher of this class.
+ * Never pass `classes.id`: the subquery reads `classes` too, so it would compare the column with itself.
+ */
 export function isClassTeacherOf(db: TenantDb, userId: string, classId: IdSource): SQL {
   return exists(
     db

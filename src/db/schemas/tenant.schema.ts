@@ -101,6 +101,36 @@ export const staffProfiles = pgTable(
   ],
 );
 
+/** A school's bell times. Each class follows one schedule. */
+export const bellSchedules = pgTable('bell_schedules', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull(),
+  workingDays: smallint('working_days').array().notNull(), // 1=Mon .. 6=Sat
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const bellPeriods = pgTable(
+  'bell_periods',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    scheduleId: uuid('schedule_id')
+      .notNull()
+      .references(() => bellSchedules.id, { onDelete: 'cascade' }),
+    periodNumber: smallint('period_number'), // null = break, lunch or assembly
+    label: text('label').notNull(),
+    startTime: text('start_time').notNull(), // HH:MM
+    endTime: text('end_time').notNull(), // HH:MM
+  },
+  (table) => [uniqueIndex('bell_periods_number_uidx').on(table.scheduleId, table.periodNumber)],
+);
+
+export const rooms = pgTable('rooms', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull().unique(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const classes = pgTable(
   'classes',
   {
@@ -115,6 +145,7 @@ export const classes = pgTable(
     classTeacherStaffId: uuid('class_teacher_staff_id').references(() => staffProfiles.id, {
       onDelete: 'set null',
     }),
+    bellScheduleId: uuid('bell_schedule_id').references(() => bellSchedules.id),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -158,6 +189,7 @@ export const subjectTeacherAssignments = pgTable(
     staffId: uuid('staff_id')
       .notNull()
       .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    weeklyPeriods: smallint('weekly_periods'), // null = no weekly limit set
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -200,33 +232,73 @@ export const students = pgTable(
   ],
 );
 
-export const timetableSlots = pgTable(
-  'timetable_slots',
+const timetableSlotColumns = () => ({
+  id: uuid('id').defaultRandom().primaryKey(),
+  academicYearId: uuid('academic_year_id')
+    .notNull()
+    .references(() => academicYears.id, { onDelete: 'cascade' }),
+  classId: uuid('class_id')
+    .notNull()
+    .references(() => classes.id, { onDelete: 'cascade' }),
+  subjectId: uuid('subject_id')
+    .notNull()
+    .references(() => subjects.id, { onDelete: 'cascade' }),
+  staffId: uuid('staff_id')
+    .notNull()
+    .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+  dayOfWeek: smallint('day_of_week').notNull(), // 1=Mon .. 6=Sat
+  periodNumber: smallint('period_number').notNull(),
+  startTime: text('start_time').notNull(), // HH:MM
+  endTime: text('end_time').notNull(), // HH:MM
+  roomNumber: text('room_number').references(() => rooms.name, { onUpdate: 'cascade' }),
+  /** Clashed before the clash rules existed. Cleared when the slot is saved again or the clash is gone. */
+  legacyClash: boolean('legacy_clash').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** The live timetable. Clashes are also blocked by exclusion constraints, see migrations 14 and 15. */
+export const timetableSlots = pgTable('timetable_slots', timetableSlotColumns(), (table) => [
+  uniqueIndex('timetable_class_day_period_uidx').on(table.classId, table.dayOfWeek, table.periodNumber),
+  index('timetable_staff_day_idx').on(table.staffId, table.dayOfWeek),
+]);
+
+/** One row while the school has unpublished timetable changes, otherwise none. */
+export const timetableDrafts = pgTable('timetable_drafts', {
+  id: smallint('id').primaryKey().default(1),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  startedByAuthUserId: text('started_by_auth_user_id').notNull(),
+});
+
+export const timetableDraftSlots = pgTable('timetable_draft_slots', timetableSlotColumns(), (table) => [
+  uniqueIndex('timetable_draft_slots_class_id_day_of_week_period_number_key').on(
+    table.classId,
+    table.dayOfWeek,
+    table.periodNumber,
+  ),
+]);
+
+/** Another teacher taking one lesson on one date. Counts only while the lesson's own teacher is away. */
+export const lessonCovers = pgTable(
+  'lesson_covers',
   {
     id: uuid('id').defaultRandom().primaryKey(),
+    coverDate: date('cover_date').notNull(),
     classId: uuid('class_id')
       .notNull()
       .references(() => classes.id, { onDelete: 'cascade' }),
-    subjectId: uuid('subject_id')
-      .notNull()
-      .references(() => subjects.id, { onDelete: 'cascade' }),
-    staffId: uuid('staff_id')
+    periodNumber: smallint('period_number').notNull(),
+    absentStaffId: uuid('absent_staff_id')
       .notNull()
       .references(() => staffProfiles.id, { onDelete: 'cascade' }),
-    dayOfWeek: smallint('day_of_week').notNull(), // 1=Mon .. 6=Sat
-    periodNumber: smallint('period_number').notNull(),
-    startTime: text('start_time').notNull(), // HH:MM
-    endTime: text('end_time').notNull(), // HH:MM
-    roomNumber: text('room_number'),
+    coverStaffId: uuid('cover_staff_id')
+      .notNull()
+      .references(() => staffProfiles.id, { onDelete: 'cascade' }),
+    assignedByAuthUserId: text('assigned_by_auth_user_id').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex('timetable_class_day_period_uidx').on(
-      table.classId,
-      table.dayOfWeek,
-      table.periodNumber,
-    ),
-    index('timetable_staff_day_idx').on(table.staffId, table.dayOfWeek),
+    uniqueIndex('lesson_covers_lesson_uidx').on(table.coverDate, table.classId, table.periodNumber),
+    index('lesson_covers_staff_date_idx').on(table.coverStaffId, table.coverDate),
   ],
 );
 
@@ -901,7 +973,7 @@ export const busRoutes = pgTable(
     driverAuthUserId: text('driver_auth_user_id'),
     tripStatus: text('trip_status').notNull().default('idle'), // idle | pickup_started | at_school | drop_started | completed
     stops: jsonb('stops')
-      .$type<Array<{ name: string; seq: number; lat: number; lng: number; etaMinutes: number }>>()
+      .$type<Array<{ name: string; seq: number; lat?: number; lng?: number; etaMinutes: number }>>()
       .notNull()
       .default([]),
     isActive: boolean('is_active').notNull().default(true),
@@ -1270,11 +1342,17 @@ export const tenantSchema = {
   tenantAuditLogs,
   academicYears,
   staffProfiles,
+  bellSchedules,
+  bellPeriods,
+  rooms,
   classes,
   subjects,
   subjectTeacherAssignments,
   students,
   timetableSlots,
+  timetableDrafts,
+  timetableDraftSlots,
+  lessonCovers,
   announcements,
   attendanceRecords,
   parentBroadcasts,

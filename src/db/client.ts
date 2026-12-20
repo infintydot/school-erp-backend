@@ -12,13 +12,18 @@ let runtimePool: pg.Pool | null = null;
 let directPool: pg.Pool | null = null;
 let saasDbInstance: SaasDb | null = null;
 
-function createPool(connectionString: string, max: number): pg.Pool {
+function createPool(connectionString: string, max: number, min: number): pg.Pool {
   const env = getEnv();
   const pool = new Pool({
     connectionString,
     max,
     idleTimeoutMillis: env.DB_IDLE_TIMEOUT_MS,
     connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT_MS,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 30_000,
+    min: Math.min(min, max),
+    // Queries started together travel together, instead of each waiting for the one before.
+    pipeline: true,
     ssl: connectionString.includes('localhost') || connectionString.includes('127.0.0.1')
       ? undefined
       : { rejectUnauthorized: true },
@@ -37,7 +42,7 @@ function createPool(connectionString: string, max: number): pg.Pool {
 export function getRuntimePool(): pg.Pool {
   if (!runtimePool) {
     const env = getEnv();
-    runtimePool = createPool(env.DATABASE_URL, env.DB_POOL_MAX);
+    runtimePool = createPool(env.DATABASE_URL, env.DB_POOL_MAX, env.DB_POOL_MIN);
   }
   return runtimePool;
 }
@@ -49,7 +54,7 @@ export function getDirectPool(): pg.Pool {
   if (!directPool) {
     const env = getEnv();
     const directUrl = env.DIRECT_DATABASE_URL ?? env.DATABASE_URL;
-    directPool = createPool(directUrl, Math.min(env.DB_POOL_MAX, 5));
+    directPool = createPool(directUrl, Math.min(env.DB_POOL_MAX, 5), 0);
   }
   return directPool;
 }
@@ -76,6 +81,15 @@ export async function checkDbHealth(): Promise<{ ok: boolean; latencyMs: number 
     logger.error({ err }, 'Database health check failed');
     return { ok: false, latencyMs: Math.round(performance.now() - start) };
   }
+}
+
+/** Opens the connections that stay ready, so the first visitors do not wait for them. */
+export async function warmUpDb(): Promise<void> {
+  const { DB_POOL_MAX, DB_POOL_MIN } = getEnv();
+  const clients = await Promise.allSettled(
+    Array.from({ length: Math.min(DB_POOL_MIN, DB_POOL_MAX) }, () => getRuntimePool().connect()),
+  );
+  for (const client of clients) if (client.status === 'fulfilled') client.value.release();
 }
 
 /**

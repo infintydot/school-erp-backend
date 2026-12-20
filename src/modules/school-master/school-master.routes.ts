@@ -1,6 +1,6 @@
 import { hasAnyPermission } from '../../auth/roles.js';
 import { STAFF_DOC_MANAGER_PERMS } from '../staff-documents/staff-documents.service.js';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { okResponse, toDto, toDtoList } from '../../lib/dto.js';
 import {
@@ -24,17 +24,27 @@ import {
   createStudentSchema,
   createSubjectSchema,
   listStudentsQuerySchema,
-  replaceTimetableSchema,
   staffDto,
   studentDto,
   subjectDto,
+  extraRolesSchema,
   updateStaffPermissionsSchema,
   updateStudentSchema,
 } from './school-master.schemas.js';
 import type { SchoolMasterService } from './school-master.service.js';
+import type { TeachersActor } from '../teachers/teaching-access.js';
 
 const uuidSchema = z.string().uuid('Invalid UUID parameter');
 const optionalUuidSchema = z.string().uuid().optional();
+
+function viewerOf(c: Context<AppEnv>): TeachersActor {
+  const user = c.get('authUser')!;
+  return {
+    userId: user.id,
+    effectiveRoles: user.effectiveRoles,
+    departmentPermissions: user.departmentPermissions,
+  };
+}
 
 export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
@@ -49,6 +59,13 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
     const summary = await service.getDashboard(tenant);
     return c.json(okResponse(summary), 200);
   });
+
+  // Names students and teachers, so it needs more than the dashboard permission.
+  routes.get(
+    '/school/registers',
+    requireAnyPermission('school:master:manage', 'school:academics:manage', 'school:students:manage'),
+    async (c) => c.json(okResponse(await service.getTodayRegisters(c.get('tenant')!)), 200),
+  );
 
   // --- Academic Years ---
 
@@ -183,7 +200,7 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
     },
   );
 
-  // --- Timetables (School Admin, Academic Coordinator, Sub Admin [academics], Class Teacher) ---
+  // --- Live timetable (edited through /academics/timetable) ---
 
   routes.get('/academics/classes/:classId/timetable', async (c) => {
     const tenant = c.get('tenant')!;
@@ -191,42 +208,6 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
     const slots = await service.getClassTimetable(tenant, classId);
     return c.json(okResponse(slots), 200);
   });
-
-  routes.put(
-    '/academics/classes/:classId/timetable',
-    requireAnyPermission('school:master:manage', 'timetable:manage'),
-    async (c) => {
-      const tenant = c.get('tenant')!;
-      const user = c.get('authUser')!;
-      const classId = uuidSchema.parse(c.req.param('classId'));
-      const body = replaceTimetableSchema.parse(await c.req.json());
-      const slots = await service.replaceClassTimetable(tenant, classId, body, {
-        userId: user.id,
-        role: user.role,
-        effectiveRoles: user.effectiveRoles,
-        departmentPermissions: user.departmentPermissions,
-      });
-      return c.json(okResponse(slots), 200);
-    },
-  );
-
-  routes.delete(
-    '/academics/classes/:classId/timetable/:slotId',
-    requireAnyPermission('school:master:manage', 'timetable:manage'),
-    async (c) => {
-      const tenant = c.get('tenant')!;
-      const user = c.get('authUser')!;
-      const classId = uuidSchema.parse(c.req.param('classId'));
-      const slotId = uuidSchema.parse(c.req.param('slotId'));
-      const result = await service.deleteTimetableSlot(tenant, classId, slotId, {
-        userId: user.id,
-        role: user.role,
-        effectiveRoles: user.effectiveRoles,
-        departmentPermissions: user.departmentPermissions,
-      });
-      return c.json(okResponse(result), 200);
-    },
-  );
 
   // --- Staff Master ---
 
@@ -253,7 +234,7 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
     async (c) => {
       const tenant = c.get('tenant')!;
       const body = createStaffSchema.parse(await c.req.json());
-      const result = await service.createStaff(tenant, body);
+      const result = await service.createStaff(tenant, body, c.get('authUser')!);
       return c.json(
         okResponse({
           staff: toDto(staffDto, result.staff),
@@ -270,6 +251,24 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
     const body = updateStaffPermissionsSchema.parse(await c.req.json());
     const updated = await service.updateStaffPermissions(tenant, staffId, body);
     return c.json(okResponse(toDto(staffDto, updated)), 200);
+  });
+
+  routes.get('/staff/:staffId/roles', requirePermission('staff:roles:manage'), async (c) => {
+    const staffId = uuidSchema.parse(c.req.param('staffId'));
+    const roles = await service.getStaffRoles(c.get('tenant')!, staffId, c.get('authUser')!.id);
+    return c.json(okResponse(roles), 200);
+  });
+
+  routes.put('/staff/:staffId/roles', requirePermission('staff:roles:manage'), async (c) => {
+    const user = c.get('authUser')!;
+    const staffId = uuidSchema.parse(c.req.param('staffId'));
+    const { roles } = extraRolesSchema.parse(await c.req.json());
+    await service.setExtraRoles(c.get('tenant')!, staffId, roles, {
+      userId: user.id,
+      role: user.role,
+      effectiveRoles: user.effectiveRoles,
+    });
+    return c.json(okResponse({ saved: true }), 200);
   });
 
   routes.delete(
@@ -294,7 +293,7 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
   routes.get('/students', requirePermission('class:roster:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const query = listStudentsQuerySchema.parse(c.req.query());
-    const result = await service.listStudents(tenant, query);
+    const result = await service.listStudents(tenant, query, viewerOf(c));
     return c.json(
       okResponse(toDtoList(studentDto, result.items), { pagination: result.pagination }),
       200,
@@ -304,7 +303,7 @@ export function createSchoolMasterRoutes(service: SchoolMasterService): Hono<App
   routes.get('/students/:studentId', requirePermission('class:roster:read'), async (c) => {
     const tenant = c.get('tenant')!;
     const studentId = uuidSchema.parse(c.req.param('studentId'));
-    const student = await service.getStudentById(tenant, studentId);
+    const student = await service.getStudentById(tenant, studentId, viewerOf(c));
     return c.json(okResponse(toDto(studentDto, student)), 200);
   });
 

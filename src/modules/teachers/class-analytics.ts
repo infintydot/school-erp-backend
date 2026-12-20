@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { examMarks, examSectionMarks, examSections, exams } from '../../db/schemas/tenant.schema.js';
 import type { TenantDb } from '../../db/tenant/tenant-db.js';
 import type { PerformanceBucket } from './bucketing.js';
@@ -41,54 +41,54 @@ export async function buildClassAnalytics(
   db: TenantDb,
   target: { classId: string; subjectId: string },
 ): Promise<ClassAnalytics> {
-  const examRows = await db
-    .select({
-      id: exams.id,
-      title: exams.title,
-      examType: exams.examType,
-      examDate: exams.examDate,
-      maxMarks: exams.maxMarks,
-      marksPublishedAt: exams.marksPublishedAt,
-    })
-    .from(exams)
-    .where(and(eq(exams.classId, target.classId), eq(exams.subjectId, target.subjectId)))
-    .orderBy(asc(exams.examDate));
-  if (examRows.length === 0) return { ...target, exams: [] };
-
-  const examIds = examRows.map((exam) => exam.id);
-  const markRows = await db
-    .select({
-      id: examMarks.id,
-      examId: examMarks.examId,
-      percentage: examMarks.percentage,
-      bucket: examMarks.bucket,
-      isAbsent: examMarks.isAbsent,
-    })
-    .from(examMarks)
-    .where(inArray(examMarks.examId, examIds));
-  const sectionRows = await db
-    .select({
-      id: examSections.id,
-      examId: examSections.examId,
-      label: examSections.label,
-      marksPerQuestion: examSections.marksPerQuestion,
-      questionCount: examSections.questionCount,
-    })
-    .from(examSections)
-    .where(inArray(examSections.examId, examIds))
-    .orderBy(asc(examSections.position));
-  const markIds = markRows.map((mark) => mark.id);
-  const sectionMarkRows =
-    markIds.length === 0
-      ? []
-      : await db
-          .select({
-            examMarkId: examSectionMarks.examMarkId,
-            sectionId: examSectionMarks.sectionId,
-            marksObtained: examSectionMarks.marksObtained,
-          })
-          .from(examSectionMarks)
-          .where(inArray(examSectionMarks.examMarkId, markIds));
+  const ofThis = and(eq(exams.classId, target.classId), eq(exams.subjectId, target.subjectId));
+  const [examRows, markRows, sectionRows, sectionMarkRows] = await Promise.all([
+    db
+      .select({
+        id: exams.id,
+        title: exams.title,
+        examType: exams.examType,
+        examDate: exams.examDate,
+        maxMarks: exams.maxMarks,
+        marksPublishedAt: exams.marksPublishedAt,
+      })
+      .from(exams)
+      .where(ofThis)
+      .orderBy(asc(exams.examDate)),
+    db
+      .select({
+        id: examMarks.id,
+        examId: examMarks.examId,
+        percentage: examMarks.percentage,
+        bucket: examMarks.bucket,
+        isAbsent: examMarks.isAbsent,
+      })
+      .from(examMarks)
+      .innerJoin(exams, eq(exams.id, examMarks.examId))
+      .where(ofThis),
+    db
+      .select({
+        id: examSections.id,
+        examId: examSections.examId,
+        label: examSections.label,
+        marksPerQuestion: examSections.marksPerQuestion,
+        questionCount: examSections.questionCount,
+      })
+      .from(examSections)
+      .innerJoin(exams, eq(exams.id, examSections.examId))
+      .where(ofThis)
+      .orderBy(asc(examSections.position)),
+    db
+      .select({
+        examMarkId: examSectionMarks.examMarkId,
+        sectionId: examSectionMarks.sectionId,
+        marksObtained: examSectionMarks.marksObtained,
+      })
+      .from(examSectionMarks)
+      .innerJoin(examMarks, eq(examMarks.id, examSectionMarks.examMarkId))
+      .innerJoin(exams, eq(exams.id, examMarks.examId))
+      .where(ofThis),
+  ]);
 
   // Map each mark to its exam so the section totals can be read per student.
   const examOfMark = new Map(markRows.map((mark) => [mark.id, mark.examId]));

@@ -118,12 +118,12 @@ export class PgKnowledgeService implements KnowledgeService {
 
   async listDocuments(tenant: TenantContext, actor: TeachersActor, subjectId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
-      await assertCanManageSubject(db, actor, subjectId);
-      const rows = await db
+      const rowsQuery = db
         .select()
         .from(knowledgeDocuments)
         .where(eq(knowledgeDocuments.subjectId, subjectId))
         .orderBy(desc(knowledgeDocuments.createdAt));
+      const [, rows] = await Promise.all([assertCanManageSubject(db, actor, subjectId), rowsQuery]);
       return rows.map(toView);
     });
   }
@@ -254,10 +254,9 @@ export class PgKnowledgeService implements KnowledgeService {
 
   async getInsights(tenant: TenantContext, actor: TeachersActor, subjectId: string): Promise<SubjectInsights> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      await assertCanManageSubject(db, actor, subjectId);
       const since = new Date(Date.now() - ALERT_WINDOW_DAYS * 24 * 60 * 60 * 1000);
 
-      const askedRows = await db
+      const askedQuery = db
         .select({
           chapter: aiDoubtLogs.chapter,
           questions: count(),
@@ -268,20 +267,25 @@ export class PgKnowledgeService implements KnowledgeService {
         .groupBy(aiDoubtLogs.chapter)
         .orderBy(desc(count()));
 
-      const publishedTeacherChapters = new Set(
-        (
-          await db
-            .select({ chapter: knowledgeDocuments.chapter })
-            .from(knowledgeDocuments)
-            .where(
-              and(
-                eq(knowledgeDocuments.subjectId, subjectId),
-                eq(knowledgeDocuments.status, 'published'),
-                inArray(knowledgeDocuments.docType, TEACHER_DOC_TYPES),
-              ),
-            )
-        ).map((row) => row.chapter),
-      );
+      const [, askedRows, published, [pending]] = await Promise.all([
+        assertCanManageSubject(db, actor, subjectId),
+        askedQuery,
+        db
+          .select({ chapter: knowledgeDocuments.chapter })
+          .from(knowledgeDocuments)
+          .where(
+            and(
+              eq(knowledgeDocuments.subjectId, subjectId),
+              eq(knowledgeDocuments.status, 'published'),
+              inArray(knowledgeDocuments.docType, TEACHER_DOC_TYPES),
+            ),
+          ),
+        db
+          .select({ value: count() })
+          .from(doubtTickets)
+          .where(and(eq(doubtTickets.subjectId, subjectId), eq(doubtTickets.status, 'pending'))),
+      ]);
+      const publishedTeacherChapters = new Set(published.map((row) => row.chapter));
 
       const chapters = askedRows.map((row) => ({
         chapter: row.chapter,
@@ -297,11 +301,6 @@ export class PgKnowledgeService implements KnowledgeService {
           students: c.students,
           message: `${c.students} students asked doubts on ${c.chapter} this week. Upload notes for this chapter.`,
         }));
-
-      const [pending] = await db
-        .select({ value: count() })
-        .from(doubtTickets)
-        .where(and(eq(doubtTickets.subjectId, subjectId), eq(doubtTickets.status, 'pending')));
 
       return {
         windowDays: ALERT_WINDOW_DAYS,

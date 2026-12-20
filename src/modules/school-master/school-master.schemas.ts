@@ -4,6 +4,7 @@ import {
   isValidSubAdminGrant,
   STAFF_ROLES,
 } from '../../auth/roles.js';
+import { COORDINATOR_ROLES } from './staff-roles.js';
 
 const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
 const time24Regex = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -63,22 +64,6 @@ export const assignSubjectTeacherSchema = z.object({
   staffId: z.string().uuid(),
 });
 
-// --- Timetable ---
-
-export const timetableSlotInputSchema = z.object({
-  subjectId: z.string().uuid(),
-  staffId: z.string().uuid(),
-  dayOfWeek: z.number().int().min(1).max(6), // 1=Mon .. 6=Sat
-  periodNumber: z.number().int().min(1).max(12),
-  startTime: z.string().regex(time24Regex, 'startTime must be HH:MM (24h)'),
-  endTime: z.string().regex(time24Regex, 'endTime must be HH:MM (24h)'),
-  roomNumber: z.string().trim().max(24).nullable().optional(),
-});
-
-export const replaceTimetableSchema = z.object({
-  slots: z.array(timetableSlotInputSchema).max(72),
-});
-
 // --- Staff Master ---
 
 export const staffRoleSchema = z.enum(STAFF_ROLES);
@@ -120,6 +105,9 @@ export const createStaffSchema = z.object({
   initialPassword: z.string().min(8).max(128).optional(),
 });
 
+/** The coordinator roles that stay switched on. The others are switched off. */
+export const extraRolesSchema = z.object({ roles: z.array(z.enum(COORDINATOR_ROLES)) });
+
 export const updateStaffPermissionsSchema = z.object({
   departmentPermissions: z.array(subAdminPermissionSchema),
   department: z.string().trim().max(80).nullable().optional(),
@@ -151,8 +139,11 @@ export const createStudentSchema = z.object({
 });
 
 export const updateStudentSchema = z.object({
+  admissionNumber: z.string().trim().min(2).max(40).optional(),
   rollNumber: z.string().trim().max(24).nullable().optional(),
   fullName: z.string().trim().min(2).max(120).optional(),
+  dateOfBirth: z.string().regex(isoDateRegex).nullable().optional(),
+  gender: z.enum(['male', 'female', 'other']).nullable().optional(),
   bloodGroup: z.string().trim().max(8).nullable().optional(),
   photoUrl: z.string().url().nullable().optional(),
   classId: z.string().uuid().nullable().optional(),
@@ -241,6 +232,7 @@ const rawStaffDtoSchema = z.object({
   designation: z.string(),
   department: z.string().nullable().optional(),
   primaryRole: z.string(),
+  secondaryRoles: z.array(z.string()).optional(),
   departmentPermissions: z.array(z.string()).default([]),
   qualification: z.string().nullable(),
   dateOfJoining: z.string().nullable(),
@@ -311,7 +303,6 @@ export type CreateAcademicYearInput = z.infer<typeof createAcademicYearSchema>;
 export type CreateClassInput = z.infer<typeof createClassSchema>;
 export type CreateSubjectInput = z.infer<typeof createSubjectSchema>;
 export type AssignSubjectTeacherInput = z.infer<typeof assignSubjectTeacherSchema>;
-export type ReplaceTimetableInput = z.infer<typeof replaceTimetableSchema>;
 export type CreateStaffInput = z.infer<typeof createStaffSchema>;
 export type UpdateStaffPermissionsInput = z.infer<typeof updateStaffPermissionsSchema>;
 export type CreateStudentInput = z.infer<typeof createStudentSchema>;

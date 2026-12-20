@@ -97,12 +97,12 @@ export async function usageBySubject(
   timeZone: string,
   filters: { questions?: SQL; credits?: SQL } = {},
 ): Promise<SubjectUsage[]> {
-  const questionRows = await db
+  const questionQuery = db
     .select({ subjectId: aiDoubtLogs.subjectId, questions: sql<number>`count(*)::int` })
     .from(aiDoubtLogs)
     .where(and(inWindow(aiDoubtLogs.createdAt, window, timeZone), filters.questions))
     .groupBy(aiDoubtLogs.subjectId);
-  const creditRows = await db
+  const creditQuery = db
     .select({
       subjectId: aiUsageEvents.subjectId,
       credits: sql<number>`coalesce(sum(${aiUsageEvents.credits}), 0)::int`,
@@ -112,9 +112,13 @@ export async function usageBySubject(
       and(isNotNull(aiUsageEvents.subjectId), inWindow(aiUsageEvents.createdAt, window, timeZone), filters.credits),
     )
     .groupBy(aiUsageEvents.subjectId);
+  const [questionRows, creditRows, names] = await Promise.all([
+    questionQuery,
+    creditQuery,
+    db.select({ id: subjects.id, name: subjects.name }).from(subjects),
+  ]);
   const questions = new Map(questionRows.map((r) => [r.subjectId, r.questions]));
   const credits = new Map(creditRows.map((r) => [r.subjectId, r.credits]));
-  const names = await db.select({ id: subjects.id, name: subjects.name }).from(subjects);
   return names
     .map((s) => ({
       subjectId: s.id,

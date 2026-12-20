@@ -1,11 +1,13 @@
 import { and, asc, desc, eq, ilike, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { buildStudentProgress, type StudentProgressView } from './student-progress.js';
+import { ATTENDANCE_SUMMARY_DAYS, summarizeAttendance } from '../teachers/attendance-summary.js';
 import {
   buildGoalsView,
   deleteSubjectGoal,
   saveSubjectGoal,
   type GoalsView,
   type SubjectGoalItem,
+  currentAcademicYear,
 } from '../goals/goals.service.js';
 export type { StudentProgressView } from './student-progress.js';
 import {
@@ -276,7 +278,7 @@ export class PgPortalsService implements PortalsService {
       let timetable: StudentDashboardView['timetable'] = [];
 
       if (student.classId) {
-        const [clsRow] = await db
+        const classQuery = db
           .select({
             id: classes.id,
             gradeName: classes.gradeName,
@@ -288,11 +290,8 @@ export class PgPortalsService implements PortalsService {
           .where(eq(classes.id, student.classId))
           .limit(1);
 
-        if (clsRow) {
-          classInfo = clsRow;
-        }
-
-        const [assignments, slots] = await Promise.all([
+        const [[clsRow], assignments, slots] = await Promise.all([
+          classQuery,
           db
             .select({
               subjectId: subjects.id,
@@ -320,6 +319,7 @@ export class PgPortalsService implements PortalsService {
             .orderBy(asc(timetableSlots.dayOfWeek), asc(timetableSlots.periodNumber)),
         ]);
 
+        if (clsRow) classInfo = clsRow;
         subjectTeachers = assignments;
         timetable = slots;
       }
@@ -352,8 +352,11 @@ export class PgPortalsService implements PortalsService {
 
   async getStudentGoals(tenant: TenantContext, studentAuthUserId: string): Promise<GoalsView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const student = await this.requireStudentByAuthUser(db, studentAuthUserId);
-      return buildGoalsView(db, student);
+      const [student, year] = await Promise.all([
+        this.requireStudentByAuthUser(db, studentAuthUserId),
+        currentAcademicYear(db),
+      ]);
+      return buildGoalsView(db, student, year);
     });
   }
 
@@ -387,8 +390,11 @@ export class PgPortalsService implements PortalsService {
     studentId: string,
   ): Promise<GoalsView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const child = await this.requireOwnedChild(db, parentAuthUserId, studentId);
-      return buildGoalsView(db, child);
+      const [child, year] = await Promise.all([
+        this.requireOwnedChild(db, parentAuthUserId, studentId),
+        currentAcademicYear(db),
+      ]);
+      return buildGoalsView(db, child, year);
     });
   }
 
@@ -399,8 +405,11 @@ export class PgPortalsService implements PortalsService {
     studentId: string,
   ): Promise<StudentProgressView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const child = await this.requireOwnedChild(db, parentAuthUserId, studentId);
-      return buildStudentProgress(db, child.id, { publishedOnly: true });
+      const [, progress] = await Promise.all([
+        this.requireOwnedChild(db, parentAuthUserId, studentId),
+        buildStudentProgress(db, studentId, { publishedOnly: true }),
+      ]);
+      return progress;
     });
   }
 
@@ -686,9 +695,8 @@ export class PgPortalsService implements PortalsService {
     studentId: string,
   ): Promise<ParentAttendanceActivityReport> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const child = await this.requireOwnedChild(db, parentAuthUserId, studentId);
-
-      const [attRows, behaviorRows] = await Promise.all([
+      const [, attRows, behaviorRows] = await Promise.all([
+        this.requireOwnedChild(db, parentAuthUserId, studentId),
         db
           .select({
             attendanceDate: attendanceRecords.attendanceDate,
@@ -696,9 +704,9 @@ export class PgPortalsService implements PortalsService {
             remarks: attendanceRecords.remarks,
           })
           .from(attendanceRecords)
-          .where(eq(attendanceRecords.studentId, child.id))
+          .where(eq(attendanceRecords.studentId, studentId))
           .orderBy(desc(attendanceRecords.attendanceDate))
-          .limit(90),
+          .limit(ATTENDANCE_SUMMARY_DAYS),
         db
           .select({
             id: behaviorRatings.id,
@@ -708,25 +716,13 @@ export class PgPortalsService implements PortalsService {
             ratedOn: behaviorRatings.ratedOn,
           })
           .from(behaviorRatings)
-          .where(eq(behaviorRatings.studentId, child.id))
+          .where(eq(behaviorRatings.studentId, studentId))
           .orderBy(desc(behaviorRatings.ratedOn))
           .limit(50),
       ]);
 
-      const totalDays = attRows.length;
-      const presentDays = attRows.filter((r) => r.status === 'present').length;
-      const absentDays = attRows.filter((r) => r.status === 'absent').length;
-      const lateDays = attRows.filter((r) => r.status === 'late').length;
-
       return {
-        summary: {
-          totalDays,
-          presentDays,
-          absentDays,
-          lateDays,
-          attendancePercentage:
-            totalDays > 0 ? Math.round(((presentDays + lateDays) / totalDays) * 10000) / 100 : 0,
-        },
+        summary: summarizeAttendance(attRows),
         attendanceHistory: attRows,
         behaviorRatings: behaviorRows,
       };

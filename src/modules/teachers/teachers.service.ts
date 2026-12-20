@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, exists, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   attendanceRecords,
   behaviorRatings,
@@ -25,6 +25,7 @@ import {
   NotFoundError,
 } from '../../lib/errors.js';
 import { hasAnyPermission } from '../../auth/roles.js';
+import { ATTENDANCE_SUMMARY_DAYS, summarizeAttendance, type AttendanceSummary } from './attendance-summary.js';
 import {
   computePercentageAndBucket,
   type MarkBucket,
@@ -32,6 +33,7 @@ import {
 } from './bucketing.js';
 import {
   getExamAccess,
+  isClassTeacherOf,
   isSubjectTeacherOf,
   teachesClass,
   managesAllDoubts,
@@ -41,6 +43,16 @@ import {
   viewsAllExams,
   type TeachersActor,
 } from './teaching-access.js';
+import {
+  assertCanMarkAttendance,
+  loadAttendanceSheet,
+  loadTeachingDay,
+  loadTeachingRoster,
+  seesOnlyOwnStudents,
+  type AttendanceSheet,
+  type TeachingDay,
+} from './class-workspace.js';
+import { schoolToday } from '../homework/homework.service.js';
 import { sectionsTotal } from './teachers.schemas.js';
 import { buildClassAnalytics, type ClassAnalytics } from './class-analytics.js';
 import { buildStudentProgress, type StudentProgressView } from '../portals/student-progress.js';
@@ -172,21 +184,36 @@ export interface TeachersService {
   markBulkAttendance(
     tenant: TenantContext,
     input: BulkAttendanceInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<BulkAttendanceSummary>;
+  getAttendanceSheet(
+    tenant: TenantContext,
+    classId: string,
+    date: string | undefined,
+    actor: TeachersActor,
+  ): Promise<AttendanceSheet>;
+  getTeachingDay(tenant: TenantContext, actor: TeachersActor): Promise<TeachingDay>;
+  getTeachingRoster(
+    tenant: TenantContext,
+    classId: string,
+    subjectId: string,
+    actor: TeachersActor,
+  ): ReturnType<typeof loadTeachingRoster>;
   getClassAttendance(
     tenant: TenantContext,
     classId: string,
     date: string,
+    actor: TeachersActor,
   ): Promise<Array<typeof attendanceRecords.$inferSelect>>;
   createParentBroadcast(
     tenant: TenantContext,
     input: CreateBroadcastInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<typeof parentBroadcasts.$inferSelect>;
   listClassBroadcasts(
     tenant: TenantContext,
     classId: string,
+    actor: TeachersActor,
   ): Promise<Array<typeof parentBroadcasts.$inferSelect>>;
   deleteParentBroadcast(
     tenant: TenantContext,
@@ -196,11 +223,12 @@ export interface TeachersService {
   createBehaviorRating(
     tenant: TenantContext,
     input: CreateBehaviorRatingInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<typeof behaviorRatings.$inferSelect>;
   listStudentBehaviorRatings(
     tenant: TenantContext,
     studentId: string,
+    actor: TeachersActor,
   ): Promise<Array<typeof behaviorRatings.$inferSelect>>;
   deleteBehaviorRating(
     tenant: TenantContext,
@@ -210,6 +238,7 @@ export interface TeachersService {
   listPtaAppointments(
     tenant: TenantContext,
     filters: { classId?: string; status?: string },
+    actor: TeachersActor,
   ): Promise<
     Array<
       (typeof ptaAppointments.$inferSelect) & {
@@ -222,6 +251,7 @@ export interface TeachersService {
     tenant: TenantContext,
     appointmentId: string,
     input: UpdatePtaAppointmentInput,
+    actor: TeachersActor,
   ): Promise<typeof ptaAppointments.$inferSelect>;
 
   // Tier 3B: Subject Teacher & Exam Coordinator
@@ -291,6 +321,11 @@ export interface TeachersService {
     studentId: string,
     actor: TeachersActor,
   ): Promise<StudentProgressView>;
+  getStudentAttendanceForStaff(
+    tenant: TenantContext,
+    studentId: string,
+    actor: TeachersActor,
+  ): Promise<AttendanceSummary>;
   listDoubtQueue(
     tenant: TenantContext,
     query: ListDoubtsQuery,
@@ -342,13 +377,36 @@ function toSectionView(section: ExamSectionRow): ExamSectionView {
   };
 }
 
+/** Messages to parents and conduct ratings belong to the class teacher of that class. */
+async function requireClassTeacher(db: TenantDb, actor: TeachersActor, classId: string, message: string) {
+  const result = await db.execute<{ ok: boolean }>(sql`SELECT ${isClassTeacherOf(db, actor.userId, classId)} AS ok`);
+  if (result.rows[0]?.ok !== true) throw new ForbiddenError(message);
+}
+
+/** SQL condition: the parent asked this teacher, or the teacher of the class they now have. */
+function handlesMeeting(db: TenantDb, userId: string) {
+  const asked = exists(
+    db
+      .select({ one: sql`1` })
+      .from(staffProfiles)
+      .where(and(eq(staffProfiles.id, ptaAppointments.teacherStaffId), eq(staffProfiles.authUserId, userId))),
+  );
+  return or(asked, isClassTeacherOf(db, userId, ptaAppointments.classId))!;
+}
+
 export class PgTeachersService implements TeachersService {
   async markBulkAttendance(
     tenant: TenantContext,
     input: BulkAttendanceInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ): Promise<BulkAttendanceSummary> {
     return withTenantDb(tenant.schemaName, async (db) => {
+      await assertCanMarkAttendance(db, actor, {
+        classId: input.classId,
+        attendanceDate: input.attendanceDate,
+        studentIds: input.entries.map((entry) => entry.studentId),
+        today: schoolToday(tenant.timezone),
+      });
       const now = new Date();
       let presentCount = 0;
       let absentCount = 0;
@@ -356,28 +414,33 @@ export class PgTeachersService implements TeachersService {
       let excusedCount = 0;
       const absentStudentIds: string[] = [];
 
-      for (const entry of input.entries) {
-        await db
-          .insert(attendanceRecords)
-          .values({
+      // One statement for the whole class. A student sent twice counts with the last status.
+      const byStudent = new Map(input.entries.map((entry) => [entry.studentId, entry]));
+      await db
+        .insert(attendanceRecords)
+        .values(
+          [...byStudent.values()].map((entry) => ({
             classId: input.classId,
             studentId: entry.studentId,
             attendanceDate: input.attendanceDate,
             status: entry.status,
             remarks: entry.remarks ?? null,
-            markedByUserId: actorUserId,
+            markedByUserId: actor.userId,
             updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: [attendanceRecords.studentId, attendanceRecords.attendanceDate],
-            set: {
-              status: sql`excluded.status`,
-              remarks: sql`excluded.remarks`,
-              markedByUserId: sql`excluded.marked_by_user_id`,
-              updatedAt: now,
-            },
-          });
+          })),
+        )
+        .onConflictDoUpdate({
+          target: [attendanceRecords.studentId, attendanceRecords.attendanceDate],
+          set: {
+            classId: sql`excluded.class_id`,
+            status: sql`excluded.status`,
+            remarks: sql`excluded.remarks`,
+            markedByUserId: sql`excluded.marked_by_user_id`,
+            updatedAt: now,
+          },
+        });
 
+      for (const entry of input.entries) {
         if (entry.status === 'present') presentCount += 1;
         else if (entry.status === 'absent') {
           absentCount += 1;
@@ -399,9 +462,34 @@ export class PgTeachersService implements TeachersService {
     });
   }
 
-  async getClassAttendance(tenant: TenantContext, classId: string, date: string) {
+  async getAttendanceSheet(
+    tenant: TenantContext,
+    classId: string,
+    date: string | undefined,
+    actor: TeachersActor,
+  ) {
     return withTenantDb(tenant.schemaName, (db) =>
-      db
+      loadAttendanceSheet(db, actor, classId, date ?? schoolToday(tenant.timezone)),
+    );
+  }
+
+  async getTeachingDay(tenant: TenantContext, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, (db) => loadTeachingDay(db, actor, schoolToday(tenant.timezone)));
+  }
+
+  async getTeachingRoster(tenant: TenantContext, classId: string, subjectId: string, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, (db) => loadTeachingRoster(db, actor, classId, subjectId));
+  }
+
+  async getClassAttendance(tenant: TenantContext, classId: string, date: string, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      if (seesOnlyOwnStudents(actor)) {
+        const result = await db.execute<{ ok: boolean }>(
+          sql`SELECT ${teachesClass(db, actor.userId, classId)} AS ok`,
+        );
+        if (!result.rows[0]?.ok) throw new ForbiddenError('You can only see attendance for classes you teach');
+      }
+      return db
         .select()
         .from(attendanceRecords)
         .where(
@@ -409,16 +497,17 @@ export class PgTeachersService implements TeachersService {
             eq(attendanceRecords.classId, classId),
             eq(attendanceRecords.attendanceDate, date),
           ),
-        ),
-    );
+        );
+    });
   }
 
   async createParentBroadcast(
     tenant: TenantContext,
     input: CreateBroadcastInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ) {
     return withTenantDb(tenant.schemaName, async (db) => {
+      await requireClassTeacher(db, actor, input.classId, 'You can only write to parents of your own class');
       const [created] = await db
         .insert(parentBroadcasts)
         .values({
@@ -426,30 +515,47 @@ export class PgTeachersService implements TeachersService {
           title: input.title,
           message: input.message,
           dueDate: input.dueDate ?? null,
-          sentByUserId: actorUserId,
+          sentByUserId: actor.userId,
         })
         .returning();
       return created!;
     });
   }
 
-  async listClassBroadcasts(tenant: TenantContext, classId: string) {
-    return withTenantDb(tenant.schemaName, (db) =>
-      db
+  async listClassBroadcasts(tenant: TenantContext, classId: string, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      if (!viewsAllExams(actor)) {
+        const result = await db.execute<{ ok: boolean }>(
+          sql`SELECT ${teachesClass(db, actor.userId, classId)} AS ok`,
+        );
+        if (result.rows[0]?.ok !== true) {
+          throw new ForbiddenError('You can only see messages of a class you teach');
+        }
+      }
+      return db
         .select()
         .from(parentBroadcasts)
         .where(eq(parentBroadcasts.classId, classId))
         .orderBy(desc(parentBroadcasts.createdAt))
-        .limit(50),
-    );
+        .limit(50);
+    });
   }
 
   async createBehaviorRating(
     tenant: TenantContext,
     input: CreateBehaviorRatingInput,
-    actorUserId: string,
+    actor: TeachersActor,
   ) {
     return withTenantDb(tenant.schemaName, async (db) => {
+      const [student] = await db
+        .select({ classId: students.classId })
+        .from(students)
+        .where(eq(students.id, input.studentId))
+        .limit(1);
+      if (!student) throw new NotFoundError('Student not found');
+      // The student's real class decides, not the one that was sent.
+      if (student.classId !== input.classId) throw new BadRequestError('This student is not in that class');
+      await requireClassTeacher(db, actor, input.classId, 'You can only rate students of your own class');
       const [created] = await db
         .insert(behaviorRatings)
         .values({
@@ -458,7 +564,7 @@ export class PgTeachersService implements TeachersService {
           category: input.category,
           rating: input.rating,
           notes: input.notes ?? null,
-          ratedByUserId: actorUserId,
+          ratedByUserId: actor.userId,
           ratedOn: input.ratedOn,
         })
         .returning();
@@ -466,23 +572,25 @@ export class PgTeachersService implements TeachersService {
     });
   }
 
-  async listStudentBehaviorRatings(tenant: TenantContext, studentId: string) {
-    return withTenantDb(tenant.schemaName, (db) =>
-      db
+  async listStudentBehaviorRatings(tenant: TenantContext, studentId: string, actor: TeachersActor) {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      await this.requireStudentView(db, studentId, actor);
+      return db
         .select()
         .from(behaviorRatings)
         .where(eq(behaviorRatings.studentId, studentId))
         .orderBy(desc(behaviorRatings.ratedOn), desc(behaviorRatings.createdAt))
-        .limit(50),
-    );
+        .limit(50);
+    });
   }
 
   async listPtaAppointments(
     tenant: TenantContext,
     filters: { classId?: string; status?: string },
+    actor: TeachersActor,
   ) {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const conditions = [];
+      const conditions = [handlesMeeting(db, actor.userId)];
       if (filters.classId) conditions.push(eq(ptaAppointments.classId, filters.classId));
       if (filters.status) conditions.push(eq(ptaAppointments.status, filters.status));
       const rows = await db
@@ -493,7 +601,7 @@ export class PgTeachersService implements TeachersService {
         })
         .from(ptaAppointments)
         .leftJoin(students, eq(ptaAppointments.studentId, students.id))
-        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .where(and(...conditions))
         .orderBy(asc(ptaAppointments.scheduledStart));
       return rows.map((r) => ({
         ...r.appointment,
@@ -507,6 +615,7 @@ export class PgTeachersService implements TeachersService {
     tenant: TenantContext,
     appointmentId: string,
     input: UpdatePtaAppointmentInput,
+    actor: TeachersActor,
   ) {
     if (input.scheduledStart && input.scheduledEnd && input.scheduledEnd <= input.scheduledStart) {
       throw new BadRequestError('scheduledEnd must be after scheduledStart');
@@ -523,7 +632,7 @@ export class PgTeachersService implements TeachersService {
           ...(input.followUpAction !== undefined ? { followUpAction: input.followUpAction } : {}),
           updatedAt: new Date(),
         })
-        .where(eq(ptaAppointments.id, appointmentId))
+        .where(and(eq(ptaAppointments.id, appointmentId), handlesMeeting(db, actor.userId)))
         .returning();
 
       if (!updated) {
@@ -706,17 +815,18 @@ export class PgTeachersService implements TeachersService {
     return withTenantDb(tenant.schemaName, async (db) => {
       // The lock keeps sections and publish state fixed while marks are written.
       const exam = await this.requireExam(db, examId, { lock: true });
-      await requireExamEdit(db, actor, exam);
+      const [, , sections] = await Promise.all([
+        requireExamEdit(db, actor, exam),
+        this.requireStudentsOfExam(
+          db,
+          exam,
+          input.entries.map((e) => e.studentId),
+        ),
+        this.listSections(db, examId),
+      ]);
       if (exam.marksPublishedAt && input.clearStudentIds.length > 0) {
         throw new ConflictError('Marks are published. Unpublish them before removing a student.');
       }
-      await this.requireStudentsOfExam(
-        db,
-        exam,
-        input.entries.map((e) => e.studentId),
-      );
-
-      const sections = await this.listSections(db, examId);
       const now = new Date();
       const result: BulkMarksResult = {
         examId,
@@ -768,9 +878,6 @@ export class PgTeachersService implements TeachersService {
           .returning({ id: examMarks.id, studentId: examMarks.studentId });
         const markIds = new Map(saved.map((row) => [row.studentId, row.id]));
 
-        await db
-          .delete(examSectionMarks)
-          .where(inArray(examSectionMarks.examMarkId, [...markIds.values()]));
         const sectionRows = input.entries.flatMap((entry) =>
           entry.isAbsent
             ? []
@@ -780,7 +887,23 @@ export class PgTeachersService implements TeachersService {
                 marksObtained: mark.marksObtained,
               })),
         );
-        if (sectionRows.length > 0) await db.insert(examSectionMarks).values(sectionRows);
+        // Students with section marks are overwritten and the others are emptied, so the two never touch the same rows.
+        const filled = new Set(sectionRows.map((row) => row.examMarkId));
+        const emptied = [...markIds.values()].filter((id) => !filled.has(id));
+        await Promise.all([
+          sectionRows.length > 0
+            ? db
+                .insert(examSectionMarks)
+                .values(sectionRows)
+                .onConflictDoUpdate({
+                  target: [examSectionMarks.examMarkId, examSectionMarks.sectionId],
+                  set: { marksObtained: sql`excluded.marks_obtained` },
+                })
+            : undefined,
+          emptied.length > 0
+            ? db.delete(examSectionMarks).where(inArray(examSectionMarks.examMarkId, emptied))
+            : undefined,
+        ]);
       }
 
       if (input.clearStudentIds.length > 0) {
@@ -809,12 +932,7 @@ export class PgTeachersService implements TeachersService {
   ): Promise<ExamMarksSheet> {
     return withTenantDb(tenant.schemaName, async (db) => {
       const exam = await this.requireExam(db, examId);
-      const access = await getExamAccess(db, actor, exam);
-      if (!access.canView) {
-        throw new ForbiddenError('You can only open marks for a class and subject you teach');
-      }
-
-      const [names] = await db
+      const namesQuery = db
         .select({
           gradeName: classes.gradeName,
           section: classes.section,
@@ -823,8 +941,7 @@ export class PgTeachersService implements TeachersService {
         .from(classes)
         .innerJoin(subjects, eq(subjects.id, exam.subjectId))
         .where(eq(classes.id, exam.classId));
-      const sections = await this.listSections(db, examId);
-      const sectionMarks = await db
+      const sectionMarksQuery = db
         .select({
           examMarkId: examSectionMarks.examMarkId,
           sectionId: examSectionMarks.sectionId,
@@ -836,7 +953,7 @@ export class PgTeachersService implements TeachersService {
         .orderBy(asc(examSections.position));
 
       // Current class members, plus anyone who has since left but already has marks.
-      const rows = await db
+      const rowsQuery = db
         .select({
           studentId: students.id,
           fullName: students.fullName,
@@ -854,6 +971,17 @@ export class PgTeachersService implements TeachersService {
             eq(examMarks.examId, examId),
           ),
         );
+
+      const [access, [names], sections, sectionMarks, rows] = await Promise.all([
+        getExamAccess(db, actor, exam),
+        namesQuery,
+        this.listSections(db, examId),
+        sectionMarksQuery,
+        rowsQuery,
+      ]);
+      if (!access.canView) {
+        throw new ForbiddenError('You can only open marks for a class and subject you teach');
+      }
 
       // Roll numbers are text, so "2" is put before "10" here rather than in SQL. Blanks go last.
       rows.sort((a, b) => {
@@ -1003,11 +1131,33 @@ export class PgTeachersService implements TeachersService {
     actor: TeachersActor,
   ): Promise<ClassAnalytics> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      if (!(await getExamAccess(db, actor, target)).canView) {
+      const [access, analytics] = await Promise.all([
+        getExamAccess(db, actor, target),
+        buildClassAnalytics(db, target),
+      ]);
+      if (!access.canView) {
         throw new ForbiddenError('You can only view analytics for a class and subject you teach');
       }
-      return buildClassAnalytics(db, target);
+      return analytics;
     });
+  }
+
+  /** The student, when this member of staff may see their records. */
+  private async requireStudentView(db: TenantDb, studentId: string, actor: TeachersActor) {
+    const [student] = await db
+      .select({
+        id: students.id,
+        classId: students.classId,
+        teaches: sql<boolean>`${teachesClass(db, actor.userId, students.classId)}`,
+      })
+      .from(students)
+      .where(eq(students.id, studentId))
+      .limit(1);
+    if (!student) throw new NotFoundError('Student not found');
+    if (!viewsAllExams(actor) && !student.teaches) {
+      throw new ForbiddenError('You can only view students in a class you teach');
+    }
+    return student;
   }
 
   async getStudentProgressForStaff(
@@ -1016,26 +1166,28 @@ export class PgTeachersService implements TeachersService {
     actor: TeachersActor,
   ): Promise<StudentProgressView> {
     return withTenantDb(tenant.schemaName, async (db) => {
-      const [student] = await db
-        .select({ id: students.id, classId: students.classId })
-        .from(students)
-        .where(eq(students.id, studentId))
-        .limit(1);
-      if (!student) throw new NotFoundError('Student not found');
+      const [, progress] = await Promise.all([
+        this.requireStudentView(db, studentId, actor),
+        buildStudentProgress(db, studentId, { publishedOnly: false }),
+      ]);
+      return progress;
+    });
+  }
 
-      if (!viewsAllExams(actor)) {
-        let teaches = false;
-        if (student.classId) {
-          const result = await db.execute<{ ok: boolean }>(
-            sql`SELECT ${teachesClass(db, actor.userId, student.classId)} AS ok`,
-          );
-          teaches = result.rows[0]?.ok === true;
-        }
-        if (!teaches) {
-          throw new ForbiddenError('You can only view students in a class you teach');
-        }
-      }
-      return buildStudentProgress(db, student.id, { publishedOnly: false });
+  async getStudentAttendanceForStaff(
+    tenant: TenantContext,
+    studentId: string,
+    actor: TeachersActor,
+  ): Promise<AttendanceSummary> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const recent = db
+        .select({ status: attendanceRecords.status })
+        .from(attendanceRecords)
+        .where(eq(attendanceRecords.studentId, studentId))
+        .orderBy(desc(attendanceRecords.attendanceDate))
+        .limit(ATTENDANCE_SUMMARY_DAYS);
+      const [rows] = await Promise.all([recent, this.requireStudentView(db, studentId, actor)]);
+      return summarizeAttendance(rows);
     });
   }
 
@@ -1206,12 +1358,14 @@ export class PgTeachersService implements TeachersService {
     if (highest > maxMarks) {
       throw new BadRequestError(`A student already has ${highest} marks in this exam`);
     }
-    for (const row of saved) {
-      await db
-        .update(examMarks)
-        .set(computePercentageAndBucket(row.marksObtained, maxMarks))
-        .where(eq(examMarks.id, row.id));
-    }
+    await Promise.all(
+      saved.map((row) =>
+        db
+          .update(examMarks)
+          .set(computePercentageAndBucket(row.marksObtained, maxMarks))
+          .where(eq(examMarks.id, row.id)),
+      ),
+    );
   }
 
   private async auditExam(

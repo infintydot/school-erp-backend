@@ -28,12 +28,15 @@ describe('Phase 7 unit logic: Webhook HMAC & Payroll Math', () => {
       lopDays: 2,
       grossMinorUnits: 5_200_000,
       pfPercentage: 12,
+      esiPercentage: 0,
+      taxMinorUnits: 0,
       otherDeductionsMinorUnits: 50_000,
     });
 
     expect(result).toEqual({
       lopDeductionMinorUnits: 400_000,
       pfDeductionMinorUnits: 624_000,
+      otherDeductionsMinorUnits: 50_000,
       netMinorUnits: 4_126_000,
     });
 
@@ -43,6 +46,8 @@ describe('Phase 7 unit logic: Webhook HMAC & Payroll Math', () => {
         lopDays: 27,
         grossMinorUnits: 5_000_000,
         pfPercentage: 12,
+        esiPercentage: 0,
+        taxMinorUnits: 0,
         otherDeductionsMinorUnits: 0,
       }),
     ).toThrow(/lopDays/i);

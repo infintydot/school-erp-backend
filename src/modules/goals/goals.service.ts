@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm';
+import { and, desc, eq, isNotNull } from 'drizzle-orm';
 import {
   academicYears,
   examMarks,
@@ -41,19 +41,12 @@ interface GoalStudent {
 export async function currentAcademicYear(
   db: TenantDb,
 ): Promise<{ id: string; name: string } | null> {
-  const [current] = await db
+  const [year] = await db
     .select({ id: academicYears.id, name: academicYears.name })
     .from(academicYears)
-    .where(eq(academicYears.isCurrent, true))
+    .orderBy(desc(academicYears.isCurrent), desc(academicYears.startDate))
     .limit(1);
-  if (current) return current;
-
-  const [latest] = await db
-    .select({ id: academicYears.id, name: academicYears.name })
-    .from(academicYears)
-    .orderBy(desc(academicYears.startDate))
-    .limit(1);
-  return latest ?? null;
+  return year ?? null;
 }
 
 /** Subjects the student's class is taught this year. */
@@ -78,13 +71,15 @@ async function classSubjectIds(
  * The student's goals and guidance for every subject taught in their class this year.
  * Only published marks feed the analysis, and absent tests are skipped.
  */
-export async function buildGoalsView(db: TenantDb, student: GoalStudent): Promise<GoalsView> {
-  const year = await currentAcademicYear(db);
+export async function buildGoalsView(
+  db: TenantDb,
+  student: GoalStudent,
+  knownYear?: { id: string; name: string } | null,
+): Promise<GoalsView> {
+  const year = knownYear === undefined ? await currentAcademicYear(db) : knownYear;
   if (!year) return { academicYear: null, subjects: [] };
 
-  const classIds = student.classId ? await classSubjectIds(db, student.classId, year.id) : [];
-
-  const goalRows = await db
+  const goalsQuery = db
     .select()
     .from(studentSubjectGoals)
     .where(
@@ -94,7 +89,12 @@ export async function buildGoalsView(db: TenantDb, student: GoalStudent): Promis
       ),
     );
 
-  const markRows = await db
+  const publishedThisYear = and(
+    eq(examMarks.studentId, student.id),
+    eq(exams.academicYearId, year.id),
+    isNotNull(exams.marksPublishedAt),
+  );
+  const marksQuery = db
     .select({
       markId: examMarks.id,
       subjectId: exams.subjectId,
@@ -105,29 +105,30 @@ export async function buildGoalsView(db: TenantDb, student: GoalStudent): Promis
     })
     .from(examMarks)
     .innerJoin(exams, eq(examMarks.examId, exams.id))
-    .where(
-      and(
-        eq(examMarks.studentId, student.id),
-        eq(exams.academicYearId, year.id),
-        isNotNull(exams.marksPublishedAt),
-      ),
-    );
+    .where(publishedThisYear);
 
-  const markIds = markRows.map((row) => row.markId);
-  const sectionRows =
-    markIds.length === 0
-      ? []
-      : await db
-          .select({
-            markId: examSectionMarks.examMarkId,
-            label: examSections.label,
-            marksPerQuestion: examSections.marksPerQuestion,
-            questionCount: examSections.questionCount,
-            marksObtained: examSectionMarks.marksObtained,
-          })
-          .from(examSectionMarks)
-          .innerJoin(examSections, eq(examSectionMarks.sectionId, examSections.id))
-          .where(inArray(examSectionMarks.examMarkId, markIds));
+  const sectionsQuery = db
+    .select({
+      markId: examSectionMarks.examMarkId,
+      label: examSections.label,
+      marksPerQuestion: examSections.marksPerQuestion,
+      questionCount: examSections.questionCount,
+      marksObtained: examSectionMarks.marksObtained,
+    })
+    .from(examSectionMarks)
+    .innerJoin(examSections, eq(examSectionMarks.sectionId, examSections.id))
+    .innerJoin(examMarks, eq(examSectionMarks.examMarkId, examMarks.id))
+    .innerJoin(exams, eq(examMarks.examId, exams.id))
+    .where(publishedThisYear);
+
+  const [classIds, goalRows, markRows, sectionRows, names] = await Promise.all([
+    student.classId ? classSubjectIds(db, student.classId, year.id) : [],
+    goalsQuery,
+    marksQuery,
+    sectionsQuery,
+    // A school has few subjects, so all names are read at once instead of waiting to know which are needed.
+    db.select({ id: subjects.id, name: subjects.name }).from(subjects),
+  ]);
 
   const sectionsByMark = new Map<string, GoalExamSection[]>();
   for (const row of sectionRows) {
@@ -159,12 +160,6 @@ export async function buildGoalsView(db: TenantDb, student: GoalStudent): Promis
     ...goalRows.map((goal) => goal.subjectId),
     ...markRows.map((mark) => mark.subjectId),
   ]);
-  const names = subjectIds.size
-    ? await db
-        .select({ id: subjects.id, name: subjects.name })
-        .from(subjects)
-        .where(inArray(subjects.id, Array.from(subjectIds)))
-    : [];
   const nameOf = new Map(names.map((row) => [row.id, row.name]));
 
   const items: SubjectGoalItem[] = Array.from(subjectIds)
