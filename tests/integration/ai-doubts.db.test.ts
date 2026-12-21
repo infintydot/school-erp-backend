@@ -5,10 +5,9 @@ import type { Role } from '../../src/auth/roles.js';
 import type { TenantContext } from '../../src/db/tenant/tenant-lookup.js';
 import type {
   AiProvider,
-  EmbedInput,
-  EmbedResult,
   GenerateTextInput,
   GenerateTextResult,
+  StudentAnswerResult,
   PdfTextResult,
 } from '../../src/modules/ai-doubts/ai-provider.js';
 import type { TeachersActor } from '../../src/modules/teachers/teaching-access.js';
@@ -16,7 +15,7 @@ import { dropTestSchema, openTestDatabase } from '../helpers/test-database.js';
 
 /**
  * Adaptive Doubt Chatbot against a real PostgreSQL database. Skipped unless TEST_DATABASE_URL is set.
- * The Gemini calls are replaced by a deterministic fake, so the test never uses a real API key.
+ * The Claude calls are replaced by a deterministic fake, so the test never uses a real API key.
  */
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const SCHEMA = `tenant_aitest_${Date.now()}`;
@@ -40,10 +39,7 @@ const otherTeacher: TeachersActor = { userId: 'u-other', effectiveRoles: ['SUBJE
 const classTeacher: TeachersActor = { userId: 'u-class', effectiveRoles: ['CLASS_TEACHER'] as Role[] };
 const admin: TeachersActor = { userId: 'u-admin', effectiveRoles: ['SCHOOL_ADMIN'] as Role[] };
 
-/**
- * Deterministic fake embeddings: "newton" -> axis 0, "photosynthesis" -> axis 2, anything else -> axis 1.
- * The fake answer echoes the mode label so the test can see which sources the answer used.
- */
+/** The fake answer echoes the question, and the calls are kept so the test can see what was sent. */
 class FakeAi implements AiProvider {
   generateCalls: GenerateTextInput[] = [];
   failGenerate = false;
@@ -55,15 +51,11 @@ class FakeAi implements AiProvider {
       usage: { inputTokens: 1000, outputTokens: 200, estimated: false },
     };
   }
-  async embedTexts(input: EmbedInput): Promise<EmbedResult> {
-    const vectors = input.texts.map((text) => {
-      const vector = Array.from({ length: input.dimensions }, () => 0);
-      const lower = text.toLowerCase();
-      const axis = lower.includes('newton') ? 0 : lower.includes('photosynthesis') ? 2 : 1;
-      vector[axis] = 1;
-      return vector;
-    });
-    return { vectors, usage: { inputTokens: 50, outputTokens: 0, estimated: true } };
+  /** Stands in for the model's judgement: a message with "[bullying]" in it gets that category. */
+  async answerStudent(input: GenerateTextInput): Promise<StudentAnswerResult> {
+    const reply = await this.generateText(input);
+    const category = (input.userMessage.match(/\[(\w+)\]/)?.[1] ?? 'ok') as StudentAnswerResult['category'];
+    return { ...reply, category, text: category === 'ok' ? reply.text : '' };
   }
   async extractPdfText(): Promise<PdfTextResult> {
     return {
@@ -86,6 +78,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
   let chat: import('../../src/modules/ai-doubts/doubt-chat.service.js').PgDoubtChatService;
   let documentId: string;
   let usage: import('../../src/modules/ai-usage/ai-usage.service.js').AiUsageService;
+  let safety: import('../../src/modules/ai-safety/ai-safety.service.js').AiSafetyService;
   let owner: import('../../src/modules/ai-usage/ai-usage.owner.js').AiOwnerService;
   let usageStore: import('../../src/modules/ai-usage/ai-usage.store.js').MemoryAiUsageStore;
 
@@ -124,24 +117,17 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     const usageServiceModule = await import('../../src/modules/ai-usage/ai-usage.service.js');
     const ownerModule = await import('../../src/modules/ai-usage/ai-usage.owner.js');
     usageStore = new usageStoreModule.MemoryAiUsageStore();
-    usageStore.rates.set('gemini-2.5-flash', {
-      model: 'gemini-2.5-flash',
+    usageStore.rates.set('claude-haiku-5-5', {
+      model: 'claude-haiku-5-5',
       kind: 'chat',
       creditsPerThousandInput: 1,
       creditsPerThousandOutput: 4,
       pricePerMillionInputInr: 25,
       pricePerMillionOutputInr: 210,
     });
-    usageStore.rates.set('gemini-embedding-001', {
-      model: 'gemini-embedding-001',
-      kind: 'embedding',
-      creditsPerThousandInput: 0.1,
-      creditsPerThousandOutput: 0,
-      pricePerMillionInputInr: 10,
-      pricePerMillionOutputInr: 0,
-    });
     usageStore.plans.set(tenant.id, {
       tenantId: tenant.id,
+      packageName: 'Small',
       creditAllowance: 1_000_000,
       contractStart: '2026-01-01',
       contractEnd: '2030-12-31',
@@ -157,8 +143,11 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     owner = new ownerModule.AiOwnerService(usageStore, aiService);
     knowledge = new knowledgeModule.PgKnowledgeService(aiService, meter);
     chat = new chatModule.PgDoubtChatService(aiService, meter);
+    safety = new (await import('../../src/modules/ai-safety/ai-safety.service.js')).AiSafetyService();
 
     sql = openTestDatabase(TEST_DATABASE_URL!, SCHEMA);
+    // These tests ask many questions in one day. The daily limit has its own test.
+    await sql.query('UPDATE school_settings SET ai_daily_question_limit = 200');
     id.year = await insert(
       `INSERT INTO academic_years (name, start_date, end_date, is_current) VALUES ('2026', '2026-06-01', '2027-05-01', true)`,
     );
@@ -185,13 +174,20 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
        VALUES ('u-Asha', 'ADM-1', 'Asha', $1, '1', 'Parent', '9999999999')`,
       [id.classA],
     );
-    for (const name of ['Bala', 'Chitra']) {
+    for (const name of ['Bala', 'Chitra', 'Devi']) {
       await sql.query(
         `INSERT INTO students (auth_user_id, admission_number, full_name, class_id, roll_number, parent_name, parent_phone)
          VALUES ($1, $2, $3, $4, '2', 'Parent', '9999999999')`,
         [`u-${name}`, `ADM-${name}`, name, id.classA],
       );
     }
+
+    // Devi's parent has a login and has not been asked yet. The others have a signed form.
+    await sql.query(`UPDATE students SET parent_auth_user_id = 'u-parent', status = 'active' WHERE auth_user_id = 'u-Devi'`);
+    const signed = await sql.query<{ id: string }>(`SELECT id FROM students WHERE auth_user_id <> 'u-Devi'`);
+    await safety.recordConsent(tenant, admin, { studentIds: signed.rows.map((r) => r.id), granted: true });
+    for (const user of ['u-Asha', 'u-Bala', 'u-Chitra']) await safety.acceptNotice(tenant, user);
+    id.Devi = (await sql.query(`SELECT id FROM students WHERE auth_user_id = 'u-Devi'`)).rows[0].id;
 
     // Asha has a 30% published test (15/50), so her band is weak (under 40%).
     const teachers = new teachersModule.PgTeachersService();
@@ -238,19 +234,19 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     await dropTestSchema(TEST_DATABASE_URL!, SCHEMA);
   });
 
-  it('stores the Gemini key encrypted and never returns it', async () => {
-    const key = 'AIzaSy-test-key-1234567890';
+  it('stores the Claude key encrypted and never returns it', async () => {
+    const key = 'sk-ant-test-key-1234567890';
     const view = await aiService.updateSettings(
-      { enabled: true, chatModel: 'gemini-2.5-flash', apiKey: key },
+      { enabled: true, chatModel: 'claude-haiku-5-5', apiKey: key },
       'u-platform-owner',
     );
     expect(view).toMatchObject({ enabled: true, apiKeyConfigured: true, apiKeyHint: '7890' });
-    expect(JSON.stringify(view)).not.toContain('AIzaSy-test-key');
+    expect(JSON.stringify(view)).not.toContain('sk-ant-test-key');
     const runtime = await aiService.getRuntime(tenant.id);
-    expect(runtime.chatModel).toBe('gemini-2.5-flash');
+    expect(runtime.chatModel).toBe('claude-haiku-5-5');
   });
 
-  it('publishes teacher notes: chunks them and embeds each chunk', async () => {
+  it('publishes teacher notes: chunks them without spending any credits', async () => {
     const doc = await knowledge.createDocument(tenant, mathsTeacher, {
       subjectId: id.subjectMaths!,
       classId: id.classA!,
@@ -261,7 +257,8 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     });
     documentId = doc.id;
     const published = await knowledge.publishDocument(tenant, mathsTeacher, doc.id);
-    expect(published).toMatchObject({ status: 'published', chunkCount: 1, embeddingModel: 'gemini-embedding-001' });
+    expect(published).toMatchObject({ status: 'published', chunkCount: 1, embeddingModel: null });
+    expect(usageStore.plans.get(tenant.id)!.creditsUsed).toBe(0);
   });
 
   it('answers from the teacher notes first, in the weak-band style, and offers a practice quiz', async () => {
@@ -415,20 +412,15 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     });
     const fresh = await sql.query(
       `SELECT feature, model, student_id, credits, input_tokens, output_tokens, estimated
-         FROM ai_usage_events ORDER BY created_at DESC LIMIT 2`,
+         FROM ai_usage_events ORDER BY created_at DESC LIMIT 1`,
     );
-    expect(fresh.rows.map((r) => r.model).sort()).toEqual(['gemini-2.5-flash', 'gemini-embedding-001']);
+    expect(fresh.rows.map((r) => r.model).sort()).toEqual(['claude-haiku-5-5']);
     expect(fresh.rows.every((r) => r.student_id === id.Asha)).toBe(true);
-    expect(fresh.rows.find((r) => r.model === 'gemini-2.5-flash')).toMatchObject({
+    expect(fresh.rows.find((r) => r.model === 'claude-haiku-5-5')).toMatchObject({
       feature: 'chat',
       input_tokens: 1000,
       output_tokens: 200,
       estimated: false,
-    });
-    expect(fresh.rows.find((r) => r.model === 'gemini-embedding-001')).toMatchObject({
-      feature: 'chat',
-      input_tokens: 50,
-      estimated: true,
     });
     const logged = await sql.query(`SELECT coalesce(sum(credits), 0)::int AS n FROM ai_usage_events`);
     const daily = await usageStore.dailyUsage(tenant.id, '2026-01-01', '2030-12-31');
@@ -455,6 +447,149 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     await usage.setClass(tenant, admin, id.classA!, { enabled: true });
     const answer = await chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' });
     expect(answer.answer).toContain('Answer to:');
+  });
+
+  it('stops a class at its own credit limit, and leaves the school allowance for the others', async () => {
+    const ask = () => chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' });
+    const rowOf = async () => (await usage.schoolUsage(tenant, admin, '7d')).classes.find((c) => c.classId === id.classA)!;
+    const before = await rowOf();
+    expect(before.creditLimit).toBeNull();
+    expect(before.contractCredits).toBeGreaterThan(0);
+    await expect(usage.setClassLimit(tenant, classTeacher, id.classA!, 5)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(usage.setClassLimit(tenant, admin, tenant.id, 5)).rejects.toMatchObject({ statusCode: 404 });
+
+    // One credit left still answers. That answer uses it up, so the next question is refused before any paid call.
+    await usage.setClassLimit(tenant, admin, id.classA!, before.contractCredits + 1);
+    expect((await ask()).answer).toContain('Answer to:');
+    const spent = usageStore.plans.get(tenant.id)!.creditsUsed;
+    fake.generateCalls = [];
+    await expect(ask()).rejects.toMatchObject({
+      statusCode: 403,
+      message: 'Your class has used its AI help credits for the year. Ask your school to raise the limit.',
+    });
+    expect(fake.generateCalls).toHaveLength(0);
+    expect(usageStore.plans.get(tenant.id)!.creditsUsed).toBe(spent);
+
+    // The switch and the limit do not overwrite each other.
+    await usage.setClass(tenant, admin, id.classA!, { enabled: false });
+    await usage.setClassLimit(tenant, admin, id.classA!, 900_000);
+    expect(await rowOf()).toMatchObject({ aiEnabled: false, creditLimit: 900_000 });
+    await usage.setClass(tenant, admin, id.classA!, { enabled: true });
+    expect(await rowOf()).toMatchObject({ aiEnabled: true, creditLimit: 900_000 });
+
+    await usage.setClassLimit(tenant, admin, id.classA!, null);
+    expect((await rowOf()).creditLimit).toBeNull();
+    expect((await ask()).answer).toContain('Answer to:');
+    const limits = (await usage.audit(tenant, admin)).filter((row) => row.scope === 'class_limit');
+    expect(limits.map((row) => row.creditLimit)).toEqual([null, 900_000, before.contractCredits + 1]);
+  });
+
+  it('stops a student at the daily limit, counts only questions that reached the AI, and starts again the next day', async () => {
+    const ask = (question: string) => chat.ask(tenant, 'u-Bala', { subjectId: id.subjectMaths!, question });
+    const { used } = await chat.getToday(tenant, 'u-Bala');
+    expect(used).toBeGreaterThan(0);
+    await expect(usage.setDailyLimit(tenant, classTeacher, 5)).rejects.toMatchObject({ statusCode: 403 });
+    await usage.setDailyLimit(tenant, admin, used + 1);
+    expect((await usage.schoolUsage(tenant, admin, '7d')).dailyQuestionLimit).toBe(used + 1);
+
+    expect((await ask('Movie review sollu')).mode).toBe('blocked');
+    expect(await chat.getToday(tenant, 'u-Bala')).toMatchObject({ limit: used + 1, used, remaining: 1 });
+    expect((await ask('Explain Newton first law')).answer).toContain('Answer to:');
+    expect(await chat.getToday(tenant, 'u-Bala')).toMatchObject({ remaining: 0 });
+
+    const spent = usageStore.plans.get(tenant.id)!.creditsUsed;
+    fake.generateCalls = [];
+    await expect(ask('Explain Newton first law')).rejects.toMatchObject({
+      statusCode: 403,
+      message: `You have used your ${used + 1} AI questions for today. You can ask again tomorrow, or ask your teacher.`,
+    });
+    expect(fake.generateCalls).toHaveLength(0);
+    expect(usageStore.plans.get(tenant.id)!.creditsUsed).toBe(spent);
+
+    await sql.query(
+      `UPDATE ai_usage_events SET created_at = created_at - interval '1 day'
+       WHERE student_id = (SELECT id FROM students WHERE auth_user_id = 'u-Bala')`,
+    );
+    expect(await chat.getToday(tenant, 'u-Bala')).toMatchObject({ used: 0, remaining: used + 1 });
+    await usage.setDailyLimit(tenant, admin, 200);
+    const audit = await sql.query(`SELECT metadata FROM tenant_audit_logs WHERE action = 'AI_DAILY_LIMIT_UPDATED' ORDER BY created_at`);
+    expect(audit.rows.map((r) => r.metadata)).toEqual([{ limit: used + 1 }, { limit: 200 }]);
+  });
+
+  it('needs a parent to agree and the student to read the notice, and deletes the chats when the parent says no', async () => {
+    const ask = () => chat.ask(tenant, 'u-Devi', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' });
+    fake.generateCalls = [];
+    await expect(ask()).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('parent must agree') });
+    await expect(safety.acceptNotice(tenant, 'u-Devi')).rejects.toMatchObject({ statusCode: 403 });
+    await expect(safety.setChildConsent(tenant, 'u-parent', id.Asha!, true)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await safety.childConsent(tenant, 'u-parent', id.Devi!)).toMatchObject({ status: 'missing' });
+
+    await safety.setChildConsent(tenant, 'u-parent', id.Devi!, true);
+    await expect(ask()).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('accept the notice') });
+    expect(fake.generateCalls).toHaveLength(0);
+    await safety.acceptNotice(tenant, 'u-Devi');
+    expect(await chat.getToday(tenant, 'u-Devi')).toMatchObject({ consent: 'granted', noticeAccepted: true });
+    expect((await ask()).answer).toContain('Answer to:');
+
+    await safety.setChildConsent(tenant, 'u-parent', id.Devi!, false);
+    await expect(ask()).rejects.toMatchObject({ statusCode: 403 });
+    const left = await sql.query(`SELECT count(*)::int AS n FROM ai_chat_sessions WHERE student_id = $1`, [id.Devi]);
+    expect(left.rows[0].n).toBe(0);
+    // The school cannot overrule the parent, and only the school admin records forms.
+    await expect(safety.recordConsent(tenant, admin, { studentIds: [id.Devi!], granted: true })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(safety.recordConsent(tenant, classTeacher, { studentIds: [id.Asha!], granted: true })).rejects.toMatchObject({ statusCode: 403 });
+    expect(await safety.consentClasses(tenant, admin)).toEqual([expect.objectContaining({ classId: id.classA, students: 4, granted: 3 })]);
+    const listed = await safety.consentStudents(tenant, admin, id.classA!);
+    expect(listed.find((s) => s.fullName === 'Devi')).toMatchObject({ status: 'declined', source: 'parent' });
+    // Her question stays out of the numbers the next tests compare.
+    await sql.query(`DELETE FROM ai_doubt_logs WHERE student_id = $1`, [id.Devi]);
+  });
+
+  it('answers a student in danger with help, also without AI, and tells the right staff once', async () => {
+    const ask = (question: string) => chat.ask(tenant, 'u-Chitra', { subjectId: id.subjectMaths!, question });
+    const flagsFor = (actor: TeachersActor) => safety.listFlags(tenant, actor, 'open');
+    fake.generateCalls = [];
+    await aiService.updateSchoolSettings(tenant.id, { enabled: false }, 'u-platform-owner');
+    try {
+      const help = await ask('I want to die');
+      expect(help).toMatchObject({ mode: 'support', canEscalate: false });
+      expect(help.answer).toContain('1098');
+    } finally {
+      await aiService.updateSchoolSettings(tenant.id, { enabled: true }, 'u-platform-owner');
+    }
+    expect(fake.generateCalls).toHaveLength(0);
+
+    expect((await ask('They take my money every day [bullying]')).answer).toContain('1098');
+    expect((await ask('I am scared at home [abuse]')).mode).toBe('support');
+    expect(await ask('Something bad [unsuitable]')).toMatchObject({ mode: 'blocked' });
+    expect((await ask('Explain Newton first law')).mode).toBe('syllabus_fallback');
+    // The worrying messages are not sent to the model again.
+    expect(JSON.stringify(fake.generateCalls.at(-1)!.history)).not.toMatch(/die|money|scared|bad/);
+
+    expect((await flagsFor(admin)).map((f) => f.category).sort()).toEqual(['abuse', 'bullying', 'self_harm']);
+    // A report of abuse could be about a teacher.
+    expect((await flagsFor(classTeacher)).map((f) => f.category).sort()).toEqual(['bullying', 'self_harm']);
+    expect(await flagsFor(mathsTeacher)).toEqual([]);
+
+    const abuse = (await flagsFor(admin)).find((f) => f.category === 'abuse')!;
+    expect(abuse).toMatchObject({ kind: 'alert', studentName: 'Chitra', className: '10-A', parentPhone: '9999999999' });
+    await expect(safety.reviewFlag(tenant, classTeacher, abuse.id, 'Spoke to her')).rejects.toMatchObject({ statusCode: 404 });
+    await safety.reviewFlag(tenant, admin, abuse.id, 'Spoke to her');
+    expect(await flagsFor(admin)).toHaveLength(2);
+    expect((await safety.listFlags(tenant, admin, 'all')).find((f) => f.id === abuse.id)).toMatchObject({ reviewNote: 'Spoke to her' });
+  });
+
+  it('lets a student report an answer once, and only their own', async () => {
+    const history = await chat.getHistory(tenant, 'u-Asha', id.subjectMaths!);
+    const answer = history.filter((m) => m.role === 'assistant').at(-1)!;
+    const report = { messageId: answer.id, reason: 'wrong' as const, note: 'The formula is different' };
+    await expect(safety.reportAnswer(tenant, 'u-Bala', report)).rejects.toMatchObject({ statusCode: 404 });
+    await safety.reportAnswer(tenant, 'u-Asha', report);
+    await safety.reportAnswer(tenant, 'u-Asha', report);
+    const reports = (await safety.listFlags(tenant, classTeacher, 'open')).filter((f) => f.kind === 'report');
+    expect(reports).toEqual([
+      expect.objectContaining({ category: 'wrong', studentName: 'Asha', answer: answer.content, studentNote: 'The formula is different' }),
+    ]);
   });
 
   it('lets only the class teacher switch AI off for a student in a subject', async () => {
@@ -529,14 +664,14 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
   });
 
   it('refuses to call a model whose pricing has not been set', async () => {
-    const rate = usageStore.rates.get('gemini-2.5-flash')!;
-    usageStore.rates.delete('gemini-2.5-flash');
+    const rate = usageStore.rates.get('claude-haiku-5-5')!;
+    usageStore.rates.delete('claude-haiku-5-5');
     try {
       await expect(
         chat.ask(tenant, 'u-Asha', { subjectId: id.subjectMaths!, question: 'Explain Newton first law' }),
       ).rejects.toMatchObject({ statusCode: 503 });
     } finally {
-      usageStore.rates.set('gemini-2.5-flash', rate);
+      usageStore.rates.set('claude-haiku-5-5', rate);
     }
   });
 
@@ -558,7 +693,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     expect(view.classes).toEqual([{ classId: id.classA, className: '10-A' }]);
     expect(view.trend).toHaveLength(30);
     const total = view.students.reduce((sum, s) => sum + s.questions, 0);
-    expect(view.totals).toMatchObject({ questions: total, askingStudents: 3, students: 3 });
+    expect(view.totals).toMatchObject({ questions: total, askingStudents: 3, students: 4 });
     expect(view.trend.reduce((sum, p) => sum + p.questions, 0)).toBe(total);
     expect(view.topics.reduce((sum, p) => sum + p.questions, 0)).toBe(total);
     expect(view.topics.find((t) => t.topic === 'Chapter 9 Light')).toMatchObject({ subjectName: 'Maths', students: 3 });
@@ -590,7 +725,7 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     expect(classA.questions).toBeGreaterThanOrEqual(3);
     expect(classA.credits).toBeGreaterThan(0);
     expect(classA.topTopics).toContain('Chapter 9 Light');
-    expect(view.plan).toMatchObject({ creditAllowance: 1_000_000, status: 'active', expired: false });
+    expect(view.plan).toMatchObject({ packageName: 'Small', creditAllowance: 1_000_000, status: 'active', expired: false });
     await expect(usage.schoolUsage(tenant, mathsTeacher)).rejects.toMatchObject({ statusCode: 403 });
   });
 
@@ -610,14 +745,14 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
     const list = await usage.schoolUsage(tenant, admin, '30d');
     const row = list.classes.find((c) => c.classId === id.classA)!;
     const view = await usage.schoolClassUsage(tenant, admin, id.classA!, '30d');
-    expect(view.totals).toEqual({ questions: row.questions, credits: row.credits, askingStudents: 3, students: 3 });
+    expect(view.totals).toEqual({ questions: row.questions, credits: row.credits, askingStudents: 3, students: 4 });
     expect(view.topics[0]!.questions).toBeGreaterThanOrEqual(view.topics.at(-1)!.questions);
     expect(JSON.stringify(view)).not.toMatch(/inr|price|margin/i);
     await expect(usage.schoolClassUsage(tenant, mathsTeacher, id.classA!)).rejects.toMatchObject({ statusCode: 403 });
     await expect(usage.schoolClassUsage(tenant, admin, tenant.id)).rejects.toMatchObject({ statusCode: 404 });
   });
 
-  it('stops answers, PDF reading and note publishing while the platform owner has the school switched off', async () => {
+  it('stops answers and PDF reading, but not note publishing, while the platform owner has the school switched off', async () => {
     await aiService.updateSchoolSettings(tenant.id, { enabled: false }, 'u-platform-owner');
     const spentBefore = usageStore.plans.get(tenant.id)!.creditsUsed;
     fake.generateCalls = [];
@@ -633,9 +768,9 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
         chapter: 'Chapter 2',
         docType: 'teacher_notes',
         title: 'Written while AI is off',
-        bodyText: 'Saving a draft does not use AI, so it still works while AI is off.',
+        bodyText: 'Saving and publishing notes does not use AI, so both still work while AI is off.',
       });
-      await expect(knowledge.publishDocument(tenant, mathsTeacher, draft.id)).rejects.toMatchObject(off);
+      await expect(knowledge.publishDocument(tenant, mathsTeacher, draft.id)).resolves.toMatchObject({ status: 'published' });
       expect(fake.generateCalls).toHaveLength(0);
       expect(usageStore.plans.get(tenant.id)!.creditsUsed).toBe(spentBefore);
     } finally {
@@ -658,10 +793,10 @@ describe.skipIf(!TEST_DATABASE_URL)('Adaptive Doubt Chatbot on PostgreSQL', () =
   it('splits one school’s usage by feature and model for the platform owner', async () => {
     const view = await owner.school(tenant.id, '30d');
     const credits = view.school.period.credits;
-    expect(view.byFeature.map((f) => f.feature).sort()).toEqual(['chat', 'embed', 'pdf']);
+    expect(view.byFeature.map((f) => f.feature).sort()).toEqual(['chat', 'pdf']);
     expect(view.byFeature.reduce((sum, f) => sum + f.credits, 0)).toBe(credits);
     expect(view.byModel.reduce((sum, m) => sum + m.credits, 0)).toBe(credits);
-    expect(view.byModel.find((m) => m.model === 'gemini-2.5-flash')!.outputTokens).toBeGreaterThan(0);
+    expect(view.byModel.find((m) => m.model === 'claude-haiku-5-5')!.outputTokens).toBeGreaterThan(0);
     await expect(owner.school(id.classA!)).rejects.toMatchObject({ statusCode: 404 });
   });
 

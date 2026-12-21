@@ -1,6 +1,7 @@
 import { AiUsageMeter } from './modules/ai-usage/ai-usage.meter.js';
 import { AiOwnerService } from './modules/ai-usage/ai-usage.owner.js';
 import { AiUsageService } from './modules/ai-usage/ai-usage.service.js';
+import { AiSafetyService } from './modules/ai-safety/ai-safety.service.js';
 import { PgAiUsageStore } from './modules/ai-usage/ai-usage.store.js';
 import { Scalar } from '@scalar/hono-api-reference';
 import { Hono } from 'hono';
@@ -85,6 +86,7 @@ export interface CreateAppDeps {
   knowledgeService?: KnowledgeService;
   doubtChatService?: DoubtChatService;
   aiUsageService?: AiUsageService;
+  aiSafetyService?: AiSafetyService;
   aiOwnerService?: AiOwnerService;
   checkDbHealth?: () => Promise<{ ok: boolean; latencyMs: number }>;
   rateLimitStore?: RateLimitStore;
@@ -235,6 +237,7 @@ export function createApp(deps: CreateAppDeps): Hono<AppEnv> {
       knowledgeService,
       doubtChatService,
       aiUsageService,
+      aiSafetyService: deps.aiSafetyService ?? new AiSafetyService(),
       aiOwnerService,
       paymentWebhookSecret: env.PAYMENT_WEBHOOK_SECRET,
       baseDomain: env.APP_BASE_DOMAIN,

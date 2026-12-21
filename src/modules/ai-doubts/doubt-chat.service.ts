@@ -14,11 +14,24 @@ import {
 import type { TenantContext } from '../../db/tenant/tenant-lookup.js';
 import { withTenantDb, type TenantDb } from '../../db/tenant/tenant-db.js';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
+import {
+  isAlert,
+  isCrisisMessage,
+  SUPPORT_REPLIES,
+  UNSUITABLE_REPLY,
+  type AlertCategory,
+} from '../ai-safety/ai-safety.rules.js';
+import {
+  assertAiConsent,
+  raiseSafetyAlert,
+  studentAiAccess,
+  type StudentAiAccess,
+} from '../ai-safety/ai-safety.service.js';
 import { buildGoalsView } from '../goals/goals.service.js';
-import { assertStudentAiAllowed } from '../ai-usage/ai-controls.js';
+import { assertDailyQuestionsLeft, assertStudentAiAllowed, dailyQuestions, type DailyQuestions } from '../ai-usage/ai-controls.js';
 import type { AiUsageMeter } from '../ai-usage/ai-usage.meter.js';
 import type { AiSettingsService } from './ai-settings.service.js';
-import { AiProviderError, estimateTokens } from './ai-provider.js';
+import { AiProviderError, AiRefusalError, ANSWER_MAX_TOKENS, estimateTokens } from './ai-provider.js';
 import { logger } from '../../lib/logger.js';
 import {
   buildSystemInstruction,
@@ -72,6 +85,8 @@ export interface AskResult {
 
 export interface DoubtChatService {
   getHistory(tenant: TenantContext, studentAuthUserId: string, subjectId: string): Promise<ChatMessageView[]>;
+  /** Whether the student may use the helper, and how many questions are left today. */
+  getToday(tenant: TenantContext, studentAuthUserId: string): Promise<DailyQuestions & StudentAiAccess>;
   ask(
     tenant: TenantContext,
     studentAuthUserId: string,
@@ -162,6 +177,16 @@ function toChatSources(sources: RankedSource[]): ChatSource[] {
   }));
 }
 
+/** Only study turns are sent again. A worrying message would otherwise raise the same alert with every question. */
+function studyTurns(
+  rows: Array<{ id: string; role: string; content: string; mode: string | null; questionMessageId: string | null }>,
+) {
+  const skipped = new Set(
+    rows.filter((r) => r.mode === 'blocked' || r.mode === 'support').flatMap((r) => [r.id, r.questionMessageId]),
+  );
+  return rows.filter((r) => !skipped.has(r.id)).map(({ role, content }) => ({ role, content }));
+}
+
 export class PgDoubtChatService implements DoubtChatService {
   constructor(
     private readonly ai: AiSettingsService,
@@ -185,6 +210,22 @@ export class PgDoubtChatService implements DoubtChatService {
     });
   }
 
+  async getToday(tenant: TenantContext, studentAuthUserId: string): Promise<DailyQuestions & StudentAiAccess> {
+    return withTenantDb(tenant.schemaName, async (db) => {
+      const [student] = await db
+        .select({ id: students.id })
+        .from(students)
+        .where(eq(students.authUserId, studentAuthUserId))
+        .limit(1);
+      if (!student) throw new ForbiddenError('Only students can use the doubt helper');
+      const [questions, access] = await Promise.all([
+        dailyQuestions(db, student.id, tenant.timezone),
+        studentAiAccess(db, student.id),
+      ]);
+      return { ...questions, ...access };
+    });
+  }
+
   /**
    * Students never see the provider's wording, which can name the platform's key or quota. The full error
    * is logged for the platform owner instead.
@@ -197,7 +238,7 @@ export class PgDoubtChatService implements DoubtChatService {
     try {
       return await this.askInner(tenant, studentAuthUserId, input);
     } catch (error) {
-      if (error instanceof AiProviderError) {
+      if (error instanceof AiProviderError && !(error instanceof AiRefusalError)) {
         logger.warn({ err: error, tenantId: tenant.id }, 'AI provider failed while answering a student doubt');
         throw new AiProviderError('The AI helper could not answer right now. Please try again in a few minutes.');
       }
@@ -217,39 +258,16 @@ export class PgDoubtChatService implements DoubtChatService {
     }
     const requestedChapter = input.chapter?.trim() || null;
 
+    // A student in danger gets help at once, also when AI is off or they have no questions left.
+    if (isCrisisMessage(question)) {
+      return this.replyWithSupport(tenant, studentAuthUserId, input.subjectId, question, 'self_harm');
+    }
+
     // Off-topic messages never reach the model. They get a polite redirect and no log entry.
     if (isNonStudyQuestion(question)) {
-      return withTenantDb(tenant.schemaName, async (db) => {
-        const ctx = await loadStudentContext(db, studentAuthUserId, input.subjectId);
-        const sessionId = await getOrCreateSession(db, ctx.id, input.subjectId);
-        const message = await db.transaction(async (tx) => {
-          const [userRow] = await tx
-            .insert(aiChatMessages)
-            .values({ sessionId, role: 'user', content: question })
-            .returning({ id: aiChatMessages.id });
-          const [assistant] = await tx
-            .insert(aiChatMessages)
-            .values({
-              sessionId,
-              role: 'assistant',
-              content: BLOCKED_REPLY,
-              mode: 'blocked',
-              questionMessageId: userRow!.id,
-            })
-            .returning({ id: aiChatMessages.id });
-          return assistant!;
-        });
-        return {
-          messageId: message.id,
-          answer: BLOCKED_REPLY,
-          mode: 'blocked' as const,
-          modeLabel: MODE_LABELS.blocked,
-          band: null,
-          chapter: null,
-          sources: [],
-          offerPracticeQuiz: false,
-          canEscalate: false,
-        };
+      return this.replyWithoutAnswer(tenant, studentAuthUserId, input.subjectId, question, {
+        mode: 'blocked',
+        content: BLOCKED_REPLY,
       });
     }
 
@@ -258,46 +276,30 @@ export class PgDoubtChatService implements DoubtChatService {
     // 1. Context: student, subject, band from the marks engine, and recent history.
     const context = await withTenantDb(tenant.schemaName, async (db) => {
       const ctx = await loadStudentContext(db, studentAuthUserId, input.subjectId);
+      await assertAiConsent(db, ctx.id);
       const goals = await buildGoalsView(db, { id: ctx.id, classId: ctx.classId });
       const subjectGoal = goals.subjects.find((s) => s.subjectId === input.subjectId);
       const band = doubtBandFor(subjectGoal?.analysis.recentAveragePercentage ?? null);
-      await assertStudentAiAllowed(db, { studentId: ctx.id, classId: ctx.classId, subjectId: input.subjectId });
+      const { classCreditLimit } = await assertStudentAiAllowed(db, { studentId: ctx.id, classId: ctx.classId, subjectId: input.subjectId });
+      await assertDailyQuestionsLeft(db, ctx.id, tenant.timezone);
       const sessionId = await getOrCreateSession(db, ctx.id, input.subjectId);
       const recent = await db
-        .select({ role: aiChatMessages.role, content: aiChatMessages.content })
+        .select({
+          id: aiChatMessages.id,
+          role: aiChatMessages.role,
+          content: aiChatMessages.content,
+          mode: aiChatMessages.mode,
+          questionMessageId: aiChatMessages.questionMessageId,
+        })
         .from(aiChatMessages)
         .where(and(eq(aiChatMessages.sessionId, sessionId), inArray(aiChatMessages.role, ['user', 'assistant'])))
         .orderBy(desc(aiChatMessages.createdAt))
         .limit(HISTORY_TURNS);
-      return { ctx, band, sessionId, history: recent.reverse() };
+      return { ctx, band, sessionId, classCreditLimit, history: studyTurns(recent.reverse()) };
     });
+    await this.meter.assertClassWithinLimit(tenant, context.ctx.classId, context.classCreditLimit);
 
-    // 2. Retrieval: embed the question, then search this class's published notes for the subject.
-    const queryVectors = await this.meter.run({
-      tenant,
-      feature: 'chat',
-      model: runtime.embeddingModel,
-      attribution: {
-        studentId: context.ctx.id,
-        classId: context.ctx.classId,
-        subjectId: input.subjectId,
-        actorAuthUserId: studentAuthUserId,
-      },
-      estimatedInputTokens: estimateTokens(question),
-      maxOutputTokens: 0,
-      call: async () => {
-        const result = await runtime.provider.embedTexts({
-          model: runtime.embeddingModel,
-          texts: [question],
-          taskType: 'RETRIEVAL_QUERY',
-          dimensions: runtime.embeddingDimensions,
-        });
-        return { value: result.vectors, usage: result.usage };
-      },
-    });
-    const queryVector = queryVectors[0];
-    if (!queryVector) throw new BadRequestError('Could not understand this question. Try rephrasing it.');
-
+    // 2. Search this class's published notes for the subject. This makes no AI call.
     const candidates = await withTenantDb(tenant.schemaName, async (db) => {
       const rows = await db
         .select({
@@ -307,7 +309,6 @@ export class PgDoubtChatService implements DoubtChatService {
           docType: knowledgeChunks.docType,
           chapter: knowledgeChunks.chapter,
           content: knowledgeChunks.content,
-          embedding: knowledgeChunks.embedding,
         })
         .from(knowledgeChunks)
         .innerJoin(knowledgeDocuments, eq(knowledgeChunks.documentId, knowledgeDocuments.id))
@@ -325,7 +326,14 @@ export class PgDoubtChatService implements DoubtChatService {
         }),
       );
     });
-    const { mode, sources } = selectSources(queryVector, candidates);
+    const { mode, sources } = selectSources(
+      {
+        question,
+        previousQuestion: context.history.filter((turn) => turn.role === 'user').at(-1)?.content,
+        chapter: requestedChapter,
+      },
+      candidates,
+    );
 
     // 3. Answer: band style plus source-only rules. History is trimmed to the last turns.
     const chapter = requestedChapter ?? sources[0]?.chapter ?? 'General';
@@ -353,19 +361,25 @@ export class PgDoubtChatService implements DoubtChatService {
       estimatedInputTokens: estimateTokens(
         [systemInstruction, ...history.map((turn) => turn.content), question].join('\n'),
       ),
-      maxOutputTokens: 1024,
+      maxOutputTokens: ANSWER_MAX_TOKENS,
       call: async () => {
-        const result = await runtime.provider.generateText({
+        const result = await runtime.provider.answerStudent({
           model: runtime.chatModel,
           systemInstruction,
           history,
           userMessage: question,
-          maxOutputTokens: 1024,
+          maxOutputTokens: ANSWER_MAX_TOKENS,
         });
-        return { value: result.text, usage: result.usage };
+        return { value: result, usage: result.usage };
       },
     });
-    const answer = truncateAnswer(generated);
+    if (generated.category !== 'ok') {
+      const { category } = generated;
+      if (isAlert(category)) return this.replyWithSupport(tenant, studentAuthUserId, input.subjectId, question, category);
+      const content = category === 'unsuitable' ? UNSUITABLE_REPLY : BLOCKED_REPLY;
+      return this.replyWithoutAnswer(tenant, studentAuthUserId, input.subjectId, question, { mode: 'blocked', content });
+    }
+    const answer = truncateAnswer(generated.text);
 
     // 4. Save the exchange and log the doubt for teacher insights.
     const assistantId = await withTenantDb(tenant.schemaName, async (db) =>
@@ -421,6 +435,68 @@ export class PgDoubtChatService implements DoubtChatService {
     };
   }
 
+  private replyWithSupport(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+    question: string,
+    category: AlertCategory,
+  ): Promise<AskResult> {
+    return this.replyWithoutAnswer(tenant, studentAuthUserId, subjectId, question, {
+      mode: 'support',
+      content: SUPPORT_REPLIES[category],
+      alert: category,
+    });
+  }
+
+  /** Saves a fixed reply instead of an answer. An alert for staff is saved with it, so neither exists alone. */
+  private async replyWithoutAnswer(
+    tenant: TenantContext,
+    studentAuthUserId: string,
+    subjectId: string,
+    question: string,
+    reply: { mode: 'blocked' | 'support'; content: string; alert?: AlertCategory },
+  ): Promise<AskResult> {
+    const { mode, content, alert } = reply;
+    const messageId = await withTenantDb(tenant.schemaName, async (db) => {
+      const ctx = await loadStudentContext(db, studentAuthUserId, subjectId);
+      await assertAiConsent(db, ctx.id);
+      const sessionId = await getOrCreateSession(db, ctx.id, subjectId);
+      return db.transaction(async (tx) => {
+        const [userRow] = await tx
+          .insert(aiChatMessages)
+          .values({ sessionId, role: 'user', content: question })
+          .returning({ id: aiChatMessages.id });
+        const [assistant] = await tx
+          .insert(aiChatMessages)
+          .values({ sessionId, role: 'assistant', content, mode, questionMessageId: userRow!.id })
+          .returning({ id: aiChatMessages.id });
+        if (alert) {
+          await raiseSafetyAlert(tx as unknown as TenantDb, {
+            studentId: ctx.id,
+            classId: ctx.classId,
+            subjectId,
+            messageId: userRow!.id,
+            category: alert,
+            question,
+          });
+        }
+        return assistant!.id;
+      });
+    });
+    return {
+      messageId,
+      answer: content,
+      mode,
+      modeLabel: MODE_LABELS[mode],
+      band: null,
+      chapter: null,
+      sources: [],
+      offerPracticeQuiz: false,
+      canEscalate: false,
+    };
+  }
+
   async escalate(tenant: TenantContext, studentAuthUserId: string, messageId: string) {
     return withTenantDb(tenant.schemaName, async (db) => {
       const [student] = await db
@@ -439,7 +515,7 @@ export class PgDoubtChatService implements DoubtChatService {
       if (!found || found.session.studentId !== student.id) throw new NotFoundError('Answer not found');
       const { message, session } = found;
       if (message.role !== 'assistant') throw new BadRequestError('Only an answer can be sent to your teacher');
-      if (message.mode === 'blocked') throw new BadRequestError('Only study questions can be sent to your teacher');
+      if (message.mode === 'blocked' || message.mode === 'support') throw new BadRequestError('Only study questions can be sent to your teacher');
 
       if (message.escalatedTicketId) return { ticketId: message.escalatedTicketId, status: 'pending' as const };
       if (!student.classId) throw new BadRequestError('You are not assigned to a class yet');

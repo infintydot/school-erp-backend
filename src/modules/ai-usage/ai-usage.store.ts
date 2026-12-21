@@ -1,10 +1,28 @@
+import { randomUUID } from 'node:crypto';
 import { and, asc, eq, gte, isNull, lte, or, sql } from 'drizzle-orm';
 import { getSaasDb } from '../../db/client.js';
-import { aiModelRates, aiUsageDaily, schoolAiPlans, tenants } from '../../db/schemas/saas.schema.js';
+import { NotFoundError } from '../../lib/errors.js';
+import { aiModelRates, aiPackages, aiUsageDaily, schoolAiPlans, tenants } from '../../db/schemas/saas.schema.js';
 import { planBlocker, type ModelRate, type ReserveFailure } from './ai-usage.rules.js';
+
+export interface AiPackageInput {
+  name: string;
+  /** The school size this package is meant for. */
+  maxUsers: number;
+  creditAllowance: number;
+  priceAmountInr: number;
+  taxPercent: number;
+  priceIncludesTax: boolean;
+}
+
+export interface AiPackage extends AiPackageInput {
+  id: string;
+}
 
 export interface SchoolPlan {
   tenantId: string;
+  /** Null for a plan with its own numbers. */
+  packageName: string | null;
   creditAllowance: number;
   contractStart: string;
   contractEnd: string;
@@ -17,6 +35,7 @@ export interface SchoolPlan {
 }
 
 export interface PlanInput {
+  packageName: string | null;
   creditAllowance: number;
   contractStart: string;
   contractEnd: string;
@@ -69,6 +88,11 @@ export interface AiUsageStore {
   getRate(model: string): Promise<ModelRate | null>;
   listRates(): Promise<ModelRate[]>;
   saveRate(rate: ModelRate, actorAuthUserId: string): Promise<void>;
+  /** Smallest package first. */
+  listPackages(): Promise<AiPackage[]>;
+  /** Adds a package, or changes the one with this id. */
+  savePackage(id: string | null, input: AiPackageInput, actorAuthUserId: string): Promise<void>;
+  deletePackage(id: string): Promise<void>;
   getPlan(tenantId: string): Promise<SchoolPlan | null>;
   savePlan(tenantId: string, input: PlanInput, actorAuthUserId: string): Promise<SchoolPlan>;
   listSchools(): Promise<SchoolSummaryRow[]>;
@@ -92,6 +116,7 @@ function classifyReserveFailure(plan: SchoolPlan | null, today: string): Reserve
 function toPlan(row: typeof schoolAiPlans.$inferSelect): SchoolPlan {
   return {
     tenantId: row.tenantId,
+    packageName: row.packageName,
     creditAllowance: row.creditAllowance,
     contractStart: row.contractStart,
     contractEnd: row.contractEnd,
@@ -151,6 +176,43 @@ export class PgAiUsageStore implements AiUsageStore {
     await getSaasDb().insert(aiModelRates).values(values).onConflictDoUpdate({ target: aiModelRates.model, set: values });
   }
 
+  async listPackages(): Promise<AiPackage[]> {
+    const rows = await getSaasDb().select().from(aiPackages).orderBy(asc(aiPackages.creditAllowance), asc(aiPackages.name));
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      maxUsers: row.maxUsers,
+      creditAllowance: row.creditAllowance,
+      priceAmountInr: Number(row.priceAmountInr),
+      taxPercent: Number(row.taxPercent),
+      priceIncludesTax: row.priceIncludesTax,
+    }));
+  }
+
+  async savePackage(id: string | null, input: AiPackageInput, actorAuthUserId: string): Promise<void> {
+    const values = {
+      name: input.name,
+      maxUsers: input.maxUsers,
+      creditAllowance: input.creditAllowance,
+      priceAmountInr: String(input.priceAmountInr),
+      taxPercent: String(input.taxPercent),
+      priceIncludesTax: input.priceIncludesTax,
+      updatedByAuthUserId: actorAuthUserId,
+      updatedAt: new Date(),
+    };
+    if (id === null) {
+      await getSaasDb().insert(aiPackages).values(values);
+      return;
+    }
+    const changed = await getSaasDb().update(aiPackages).set(values).where(eq(aiPackages.id, id)).returning({ id: aiPackages.id });
+    if (changed.length === 0) throw new NotFoundError('Package not found');
+  }
+
+  async deletePackage(id: string): Promise<void> {
+    const removed = await getSaasDb().delete(aiPackages).where(eq(aiPackages.id, id)).returning({ id: aiPackages.id });
+    if (removed.length === 0) throw new NotFoundError('Package not found');
+  }
+
   async getPlan(tenantId: string): Promise<SchoolPlan | null> {
     const [row] = await getSaasDb().select().from(schoolAiPlans).where(eq(schoolAiPlans.tenantId, tenantId)).limit(1);
     return row ? toPlan(row) : null;
@@ -159,6 +221,7 @@ export class PgAiUsageStore implements AiUsageStore {
   async savePlan(tenantId: string, input: PlanInput, actorAuthUserId: string): Promise<SchoolPlan> {
     const values = {
       tenantId,
+      packageName: input.packageName,
       creditAllowance: input.creditAllowance,
       contractStart: input.contractStart,
       contractEnd: input.contractEnd,
@@ -282,6 +345,7 @@ export class PgAiUsageStore implements AiUsageStore {
 /** In-memory store with the same rules, used by the tests. */
 export class MemoryAiUsageStore implements AiUsageStore {
   rates = new Map<string, ModelRate>();
+  packages = new Map<string, AiPackage>();
   plans = new Map<string, SchoolPlan>();
   schools: Array<Omit<SchoolSummaryRow, 'plan'>> = [];
   daily: Array<DailyUsageRow & { tenantId: string }> = [];
@@ -294,6 +358,17 @@ export class MemoryAiUsageStore implements AiUsageStore {
   }
   async saveRate(rate: ModelRate) {
     this.rates.set(rate.model, rate);
+  }
+  async listPackages() {
+    return [...this.packages.values()].sort((a, b) => a.creditAllowance - b.creditAllowance || a.name.localeCompare(b.name));
+  }
+  async savePackage(id: string | null, input: AiPackageInput) {
+    if (id !== null && !this.packages.has(id)) throw new NotFoundError('Package not found');
+    const key = id ?? randomUUID();
+    this.packages.set(key, { ...input, id: key });
+  }
+  async deletePackage(id: string) {
+    if (!this.packages.delete(id)) throw new NotFoundError('Package not found');
   }
   async getPlan(tenantId: string) {
     return this.plans.get(tenantId) ?? null;

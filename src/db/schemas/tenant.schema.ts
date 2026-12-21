@@ -32,6 +32,8 @@ export const schoolSettings = pgTable('school_settings', {
   contactPhone: text('contact_phone'),
   address: text('address'),
   branding: jsonb('branding').$type<Record<string, unknown>>().notNull().default({}),
+  /** Questions each student may ask the AI helper in a day, over all subjects. */
+  aiDailyQuestionLimit: integer('ai_daily_question_limit').notNull().default(10),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -1297,12 +1299,14 @@ export const aiUsageEvents = pgTable(
   ],
 );
 
-/** Class-level AI switch. No row means AI is on for the class. */
+/** Class-level AI switch and yearly credit limit. No row means AI is on for the class, with no limit of its own. */
 export const aiClassControls = pgTable('ai_class_controls', {
   classId: uuid('class_id')
     .primaryKey()
     .references(() => classes.id, { onDelete: 'cascade' }),
   aiEnabled: boolean('ai_enabled').notNull(),
+  /** Credits the class may use in a contract year. Null means it only shares the school's credits. */
+  creditLimit: integer('credit_limit'),
   updatedByAuthUserId: text('updated_by_auth_user_id').notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -1334,10 +1338,51 @@ export const aiControlAudit = pgTable('ai_control_audit', {
   studentId: uuid('student_id').references(() => students.id, { onDelete: 'set null' }),
   subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
   aiEnabled: boolean('ai_enabled').notNull(),
+  /** Set on `class_limit` rows. Null there means the limit was removed. */
+  creditLimit: integer('credit_limit'),
   reason: text('reason'),
 });
 
+/** A parent's answer about the AI helper, given in their login or on a paper form. No row means nobody was asked. */
+export const aiConsents = pgTable('ai_consents', {
+  studentId: uuid('student_id')
+    .primaryKey()
+    .references(() => students.id, { onDelete: 'cascade' }),
+  granted: boolean('granted').notNull(),
+  source: text('source').notNull(), // parent | school
+  guardianName: text('guardian_name').notNull(),
+  recordedByAuthUserId: text('recorded_by_auth_user_id').notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  studentNoticeAt: timestamp('student_notice_at', { withTimezone: true }),
+});
+
+/** Something a person at the school has to look at: a worrying message, or an answer a student reported. */
+export const aiSafetyFlags = pgTable(
+  'ai_safety_flags',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    classId: uuid('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
+    messageId: uuid('message_id').references(() => aiChatMessages.id, { onDelete: 'set null' }),
+    kind: text('kind').notNull(), // alert | report
+    category: text('category').notNull(),
+    question: text('question').notNull(),
+    answer: text('answer'),
+    studentNote: text('student_note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    reviewedByAuthUserId: text('reviewed_by_auth_user_id'),
+    reviewNote: text('review_note'),
+  },
+  (table) => [index('ai_safety_flags_class_idx').on(table.classId, table.createdAt)],
+);
+
 export const tenantSchema = {
+  aiConsents,
+  aiSafetyFlags,
   schoolSettings,
   tenantAuditLogs,
   academicYears,

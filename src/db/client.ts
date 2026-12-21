@@ -30,7 +30,17 @@ function createPool(connectionString: string, max: number, min: number): pg.Pool
   });
 
   pool.on('error', (err) => {
-    logger.error({ err }, 'Unexpected idle PostgreSQL client error');
+    const pgError = err as NodeJS.ErrnoException;
+    logger.warn(
+      {
+        error: {
+          name: err.name,
+          ...(pgError.code ? { code: pgError.code } : {}),
+          ...(pgError.syscall ? { syscall: pgError.syscall } : {}),
+        },
+      },
+      'Idle PostgreSQL client disconnected',
+    );
   });
 
   return pool;

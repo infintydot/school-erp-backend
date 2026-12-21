@@ -1,4 +1,4 @@
-import { NotFoundError } from '../../lib/errors.js';
+import { ConflictError, NotFoundError } from '../../lib/errors.js';
 import type { AiSettingsService, AiSettingsView, SchoolAiSettingsView } from '../ai-doubts/ai-settings.service.js';
 import {
   addDays,
@@ -18,7 +18,7 @@ import {
   type UsageRange,
   type UsageWindow,
 } from './ai-usage.rules.js';
-import type { AiUsageStore, PlanInput, SchoolPlan, SchoolSummaryRow, UsageSums } from './ai-usage.store.js';
+import type { AiPackage, AiPackageInput, AiUsageStore, PlanInput, SchoolPlan, SchoolSummaryRow, UsageSums } from './ai-usage.store.js';
 
 /** The platform's reporting day. Each school's own pages use the school's timezone. */
 const PLATFORM_TIMEZONE = 'Asia/Kolkata';
@@ -26,6 +26,7 @@ const NO_USAGE: UsageSums = { requests: 0, credits: 0, costInr: 0 };
 
 export function planView(plan: SchoolPlan, today: string) {
   return {
+    packageName: plan.packageName,
     creditAllowance: plan.creditAllowance,
     creditsUsed: plan.creditsUsed,
     creditsRemaining: Math.max(0, plan.creditAllowance - plan.creditsUsed),
@@ -79,7 +80,7 @@ export interface OwnerSchoolRow {
   period: UsageSums;
   /** Usage since the contract started. */
   contract: UsageSums;
-  /** Net price minus the Gemini cost since the contract started, in INR. Null when there is no plan. */
+  /** Net price minus the AI cost since the contract started, in INR. Null when there is no plan. */
   marginToDateInr: number | null;
 }
 
@@ -93,6 +94,7 @@ export interface OwnerOverview {
   /** Models in use that have no price yet. AI stays blocked until they do. */
   missingRates: string[];
   rates: ModelRate[];
+  packages: AiPackage[];
   totals: UsageSums & { schools: number; live: number };
   trend: OwnerTrendPoint[];
   schools: OwnerSchoolRow[];
@@ -103,6 +105,7 @@ export interface OwnerSchoolAnalytics {
   school: OwnerSchoolRow;
   platform: AiSettingsView;
   missingRates: string[];
+  packages: AiPackage[];
   forecast: AllowanceForecast | null;
   trend: OwnerTrendPoint[];
   byFeature: Array<UsageSums & { feature: string }>;
@@ -120,10 +123,11 @@ export class AiOwnerService {
   async overview(range: UsageRange = '30d'): Promise<OwnerOverview> {
     const today = localDate(this.now(), PLATFORM_TIMEZONE);
     const window = usageWindow(range, today, null);
-    const [platform, schoolSettings, rates, schools, daily, contractUsage] = await Promise.all([
+    const [platform, schoolSettings, rates, packages, schools, daily, contractUsage] = await Promise.all([
       this.settings.getSettings(),
       this.settings.listSchoolSettings(),
       this.store.listRates(),
+      this.store.listPackages(),
       this.store.listSchools(),
       this.store.dailyUsageAllSchools(window.from, window.to),
       this.store.contractUsageAllSchools(),
@@ -146,6 +150,7 @@ export class AiOwnerService {
       platform,
       missingRates,
       rates,
+      packages,
       totals: {
         ...roundCost(total(daily)),
         schools: rows.length,
@@ -160,10 +165,11 @@ export class AiOwnerService {
     const today = localDate(this.now(), PLATFORM_TIMEZONE);
     const school = await this.findSchool(tenantId);
     const window = usageWindow(range, today, school.plan?.contractStart ?? null);
-    const [platform, settings, rates, daily, contractDaily, forecast] = await Promise.all([
+    const [platform, settings, rates, packages, daily, contractDaily, forecast] = await Promise.all([
       this.settings.getSettings(),
       this.settings.getSchoolSettings(tenantId),
       this.store.listRates(),
+      this.store.listPackages(),
       this.store.dailyUsage(tenantId, window.from, window.to),
       this.store.dailyUsage(tenantId, school.plan?.contractStart ?? '1970-01-01', today),
       planForecast(this.store, school.plan, today),
@@ -184,6 +190,7 @@ export class AiOwnerService {
       }),
       platform,
       missingRates,
+      packages,
       forecast,
       trend: trendOf(daily, window),
       byFeature: [...sumBy(daily, (row) => row.feature)]
@@ -206,6 +213,19 @@ export class AiOwnerService {
   async saveRate(model: string, rate: Omit<ModelRate, 'model'>, actorAuthUserId: string): Promise<ModelRate[]> {
     await this.store.saveRate({ model, ...rate }, actorAuthUserId);
     return this.store.listRates();
+  }
+
+  /** Adds a package, or changes one when an id is given. Schools that already have it keep what they bought. */
+  async savePackage(id: string | null, input: AiPackageInput, actorAuthUserId: string): Promise<AiPackage[]> {
+    const sameName = (await this.store.listPackages()).find((p) => p.name.toLowerCase() === input.name.toLowerCase());
+    if (sameName && sameName.id !== id) throw new ConflictError('There is already a package with this name');
+    await this.store.savePackage(id, input, actorAuthUserId);
+    return this.store.listPackages();
+  }
+
+  async deletePackage(id: string): Promise<AiPackage[]> {
+    await this.store.deletePackage(id);
+    return this.store.listPackages();
   }
 
   async savePlan(tenantId: string, input: PlanInput, actorAuthUserId: string): Promise<SchoolPlan> {
@@ -256,7 +276,7 @@ function trendOf(rows: Array<UsageSums & { usageDate: string }>, window: UsageWi
 
 function modelsWithoutRates(platform: AiSettingsView, rates: ModelRate[]): string[] {
   const priced = new Set(rates.map((r) => r.model));
-  return [...new Set([platform.chatModel, platform.embeddingModel])].filter((model) => !priced.has(model));
+  return [platform.chatModel].filter((model) => !priced.has(model));
 }
 
 /** A school the owner has not changed yet: AI is on, with the default key if there is one. */

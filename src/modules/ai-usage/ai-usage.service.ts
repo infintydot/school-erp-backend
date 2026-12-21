@@ -23,7 +23,15 @@ import {
   type SubjectUsage,
   type TopicCount,
 } from './ai-usage.analytics.js';
-import { listClassTeacherAi, listControlAudit, setClassAi, setStudentAi } from './ai-controls.js';
+import {
+  getDailyLimit,
+  listClassTeacherAi,
+  listControlAudit,
+  setClassAi,
+  setClassLimit,
+  setDailyLimit,
+  setStudentAi,
+} from './ai-controls.js';
 import { planForecast, planView, type PlanView } from './ai-usage.owner.js';
 import {
   bucketsIn,
@@ -59,6 +67,10 @@ export interface SchoolUsageClassRow {
   credits: number;
   /** This class's part of the yearly allowance, counted from the contract start. Null without a plan. */
   allowancePercent: number | null;
+  /** Credits this class may use in a contract year. Null when it only shares the school's credits. */
+  creditLimit: number | null;
+  /** Credits used since the contract started, whatever range is shown. Counts towards `creditLimit`. */
+  contractCredits: number;
   topTopics: string[];
 }
 
@@ -66,6 +78,8 @@ export interface SchoolUsageView {
   window: UsageWindow;
   plan: PlanView | null;
   forecast: AllowanceForecast | null;
+  /** Questions each student may ask in a day. */
+  dailyQuestionLimit: number;
   totals: {
     questions: number;
     credits: number;
@@ -163,7 +177,11 @@ export class AiUsageService {
         .from(classes)
         .orderBy(asc(classes.gradeName), asc(classes.section));
       const controlQuery = db
-        .select({ classId: aiClassControls.classId, enabled: aiClassControls.aiEnabled })
+        .select({
+          classId: aiClassControls.classId,
+          enabled: aiClassControls.aiEnabled,
+          creditLimit: aiClassControls.creditLimit,
+        })
         .from(aiClassControls);
       const questionQuery = db
         .select({
@@ -192,7 +210,7 @@ export class AiUsageService {
         })
         .from(aiDoubtLogs)
         .where(asked);
-      const [classRows, controls, questionRows, creditRows, topicRows, [overall], trend, bySubject, topics] =
+      const [classRows, controls, questionRows, creditRows, topicRows, [overall], trend, bySubject, topics, dailyQuestionLimit] =
         await Promise.all([
           classQuery,
           controlQuery,
@@ -203,9 +221,10 @@ export class AiUsageService {
           usageTrend(db, window, zone),
           usageBySubject(db, window, zone),
           topTopics(db, window, zone, CHART_TOPICS),
+          getDailyLimit(db),
         ]);
 
-      const enabledByClass = new Map(controls.map((c) => [c.classId, c.enabled]));
+      const controlsByClass = new Map(controls.map((c) => [c.classId, c]));
       const questionsByClass = new Map(questionRows.map((r) => [r.classId, r]));
       const creditsByClass = new Map(creditRows.map((r) => [r.classId, r]));
       const topicsByClass = topicsByKey(topicRows);
@@ -213,6 +232,7 @@ export class AiUsageService {
       return {
         window,
         plan: plan ? planView(plan, today) : null,
+        dailyQuestionLimit,
         totals: {
           questions: overall?.questions ?? 0,
           askingStudents: overall?.askingStudents ?? 0,
@@ -226,7 +246,7 @@ export class AiUsageService {
           return {
             classId: cls.id,
             className: `${cls.gradeName}-${cls.section}`,
-            aiEnabled: enabledByClass.get(cls.id) ?? true,
+            aiEnabled: controlsByClass.get(cls.id)?.enabled ?? true,
             questions: q?.questions ?? 0,
             askingStudents: q?.askingStudents ?? 0,
             credits: c?.credits ?? 0,
@@ -234,6 +254,8 @@ export class AiUsageService {
               plan && plan.creditAllowance > 0
                 ? Math.round(((c?.contractCredits ?? 0) / plan.creditAllowance) * 1000) / 10
                 : null,
+            creditLimit: controlsByClass.get(cls.id)?.creditLimit ?? null,
+            contractCredits: c?.contractCredits ?? 0,
             topTopics: topN(topicsByClass.get(cls.id) ?? new Map(), ROW_TOPICS),
           };
         }),
@@ -306,6 +328,19 @@ export class AiUsageService {
     await withTenantDb(tenant.schemaName, (db) =>
       setClassAi(db, actor, { classId, enabled: input.enabled, reason: input.reason ?? null }),
     );
+  }
+
+  async setDailyLimit(tenant: TenantContext, actor: TeachersActor, limit: number): Promise<void> {
+    await withTenantDb(tenant.schemaName, (db) => setDailyLimit(db, actor, limit));
+  }
+
+  async setClassLimit(
+    tenant: TenantContext,
+    actor: TeachersActor,
+    classId: string,
+    creditLimit: number | null,
+  ): Promise<void> {
+    await withTenantDb(tenant.schemaName, (db) => setClassLimit(db, actor, { classId, creditLimit }));
   }
 
   async setStudent(

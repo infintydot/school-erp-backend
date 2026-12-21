@@ -1,0 +1,1 @@
+ALTER TABLE "saas_core"."ai_settings" ALTER COLUMN "chat_model" SET DEFAULT 'gemini-3.5-flash-lite';

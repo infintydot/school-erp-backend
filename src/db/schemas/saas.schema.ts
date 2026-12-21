@@ -153,12 +153,13 @@ export const globalAuditLogs = saasCore.table(
 /**
  * Platform AI settings (single row, id = 'default'). Managed by the platform owner.
  * The API key is stored encrypted (AES-256-GCM) and is never returned to the browser.
+ * The defaults below are from the first provider. `ai-settings.service.ts` always writes every column.
  */
 export const aiSettings = saasCore.table('ai_settings', {
   id: text('id').primaryKey(),
   enabled: boolean('enabled').notNull().default(false),
   provider: text('provider').notNull().default('gemini'),
-  chatModel: text('chat_model').notNull().default('gemini-2.5-flash'),
+  chatModel: text('chat_model').notNull().default('gemini-3.5-flash-lite'),
   embeddingModel: text('embedding_model').notNull().default('gemini-embedding-001'),
   embeddingDimensions: integer('embedding_dimensions').notNull().default(768),
   apiKeyEncrypted: text('api_key_encrypted'),
@@ -186,8 +187,8 @@ export const schoolAiSettings = saasCore.table('school_ai_settings', {
 });
 
 /**
- * AI credit rates per Gemini model. Credits are what a school's allowance is measured in, so
- * changing a Google price changes margin, not the credits a school has used.
+ * AI credit rates per model. Credits are what a school's allowance is measured in, so
+ * changing a provider price changes margin, not the credits a school has used.
  * Prices are INR per million tokens. Cost is stored on each usage event at the time it happens.
  */
 export const aiModelRates = saasCore.table('ai_model_rates', {
@@ -202,6 +203,23 @@ export const aiModelRates = saasCore.table('ai_model_rates', {
 });
 
 /**
+ * AI packages the platform owner sells. A school's plan copies the numbers when a package is chosen,
+ * so changing or removing a package never changes what a school has already bought.
+ */
+export const aiPackages = saasCore.table('ai_packages', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull().unique(),
+  /** The school size this package is meant for. Shown as advice, not enforced. */
+  maxUsers: integer('max_users').notNull(),
+  creditAllowance: integer('credit_allowance').notNull(),
+  priceAmountInr: numeric('price_amount_inr', { precision: 12, scale: 2 }).notNull(),
+  taxPercent: numeric('tax_percent', { precision: 5, scale: 2 }).notNull().default('18'),
+  priceIncludesTax: boolean('price_includes_tax').notNull().default(true),
+  updatedByAuthUserId: text('updated_by_auth_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
  * One AI allowance per school per contract year. Covers the yearly fee the school pays up front.
  * credits_used is the running counter that every AI call checks atomically.
  */
@@ -209,6 +227,8 @@ export const schoolAiPlans = saasCore.table('school_ai_plans', {
   tenantId: uuid('tenant_id')
     .primaryKey()
     .references(() => tenants.id, { onDelete: 'cascade' }),
+  /** The package this plan was made from. Null for a plan with its own numbers. */
+  packageName: text('package_name'),
   creditAllowance: integer('credit_allowance').notNull(),
   contractStart: date('contract_start').notNull(),
   contractEnd: date('contract_end').notNull(),

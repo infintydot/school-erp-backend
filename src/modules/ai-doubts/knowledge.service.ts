@@ -14,7 +14,7 @@ import { BadRequestError, ForbiddenError, NotFoundError } from '../../lib/errors
 import type { TeachersActor } from '../teachers/teaching-access.js';
 import { ALERT_STUDENT_THRESHOLD, ALERT_WINDOW_DAYS, KNOWLEDGE_DOC_TYPES, type KnowledgeDocType } from './doubt-rules.js';
 import { chunkText } from './knowledge-retrieval.js';
-import { estimateTokens } from './ai-provider.js';
+import { PDF_MAX_TOKENS } from './ai-provider.js';
 import type { AiUsageMeter } from '../ai-usage/ai-usage.meter.js';
 import type { AiSettingsService } from './ai-settings.service.js';
 
@@ -167,7 +167,7 @@ export class PgKnowledgeService implements KnowledgeService {
       model: runtime.chatModel,
       attribution: { actorAuthUserId: actor.userId },
       estimatedInputTokens: Math.ceil(pdfBase64.length / 4),
-      maxOutputTokens: 8192,
+      maxOutputTokens: PDF_MAX_TOKENS,
       call: async () => {
         const result = await runtime.provider.extractPdfText({ model: runtime.chatModel, pdfBase64 });
         return { value: result.text, usage: result.usage };
@@ -183,26 +183,8 @@ export class PgKnowledgeService implements KnowledgeService {
       return row;
     });
 
-    const runtime = await this.ai.getRuntime(tenant.id);
     const pieces = chunkText(doc.bodyText);
     if (pieces.length === 0) throw new BadRequestError('Nothing to index in this document');
-    const vectors = await this.meter.run({
-      tenant,
-      feature: 'embed',
-      model: runtime.embeddingModel,
-      attribution: { subjectId: doc.subjectId, classId: doc.classId, actorAuthUserId: actor.userId },
-      estimatedInputTokens: pieces.reduce((sum, piece) => sum + estimateTokens(piece), 0),
-      maxOutputTokens: 0,
-      call: async () => {
-        const result = await runtime.provider.embedTexts({
-          model: runtime.embeddingModel,
-          texts: pieces,
-          taskType: 'RETRIEVAL_DOCUMENT',
-          dimensions: runtime.embeddingDimensions,
-        });
-        return { value: result.vectors, usage: result.usage };
-      },
-    });
 
     return withTenantDb(tenant.schemaName, async (db) => {
       const updated = await db.transaction(async (tx) => {
@@ -212,7 +194,8 @@ export class PgKnowledgeService implements KnowledgeService {
             documentId,
             chunkIndex: index,
             content,
-            embedding: vectors[index]!,
+            // The column is from the earlier search by meaning. Notes are now searched by their words.
+            embedding: [],
             subjectId: doc.subjectId,
             classId: doc.classId,
             chapter: doc.chapter,
@@ -224,7 +207,7 @@ export class PgKnowledgeService implements KnowledgeService {
           .set({
             status: 'published',
             chunkCount: pieces.length,
-            embeddingModel: runtime.embeddingModel,
+            embeddingModel: null,
             publishedAt: new Date(),
             updatedAt: new Date(),
           })
