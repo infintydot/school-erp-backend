@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { KNOWLEDGE_DOC_TYPES, MAX_QUESTION_LENGTH } from './doubt-rules.js';
-import { ALLOWED_EMBEDDING_DIMENSIONS } from './ai-settings.service.js';
 
 const uuid = z.string().uuid('Invalid UUID');
 
@@ -40,12 +39,6 @@ export const updateAiSettingsSchema = z
   .object({
     enabled: z.boolean().optional(),
     chatModel: z.string().trim().min(1).max(120).optional(),
-    embeddingModel: z.string().trim().min(1).max(120).optional(),
-    embeddingDimensions: z
-      .number()
-      .int()
-      .refine((value) => (ALLOWED_EMBEDDING_DIMENSIONS as readonly number[]).includes(value), 'Unsupported size')
-      .optional(),
     apiKey: z.string().trim().max(256).nullable().optional(),
   })
   .strict();

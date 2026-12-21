@@ -19,6 +19,7 @@ describe.skipIf(!isLocal)('AI usage store on PostgreSQL', () => {
   let otherSchool: string;
 
   const plan = (contractStart: string, contractEnd: string) => ({
+    packageName: null,
     creditAllowance: 100,
     contractStart,
     contractEnd,
@@ -83,6 +84,24 @@ describe.skipIf(!isLocal)('AI usage store on PostgreSQL', () => {
     expect(edited).toMatchObject({ creditAllowance: 500, creditsUsed: 90 });
     const renewed = await store.savePlan(school, plan('2027-01-01', '2027-12-31'), 'owner');
     expect(renewed.creditsUsed).toBe(7);
+  });
+
+  it('starts with packages up to 3,000 users, and a plan keeps its numbers when its package changes', async () => {
+    const starter = await store.listPackages();
+    expect(starter.map((p) => [p.name, p.maxUsers])).toEqual([
+      ['Starter', 200], ['Small', 500], ['Medium', 1500], ['Large', 3000],
+    ]);
+    const small = starter[1]!;
+    const { creditAllowance, priceAmountInr, taxPercent, priceIncludesTax } = small;
+    const bought = { packageName: small.name, creditAllowance, priceAmountInr, taxPercent, priceIncludesTax };
+    await store.savePlan(otherSchool, { ...plan('2026-01-01', '2026-12-31'), ...bought }, 'owner');
+    const { id, ...values } = small;
+    await store.savePackage(id, { ...values, creditAllowance: 5 }, 'owner');
+    expect((await store.listPackages())[0]).toMatchObject({ name: 'Small', creditAllowance: 5 });
+    await store.deletePackage(id);
+    expect(await store.getPlan(otherSchool)).toMatchObject(bought);
+    await expect(store.deletePackage(id)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(store.savePackage(id, values, 'owner')).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it('adds usage up per school and day, and since each school’s contract started', async () => {

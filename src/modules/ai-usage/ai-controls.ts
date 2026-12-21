@@ -2,12 +2,15 @@ import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   aiClassControls,
   aiControlAudit,
+  aiUsageEvents,
   aiStudentControls,
   classes,
+  schoolSettings,
   staffProfiles,
   students,
   subjects,
   subjectTeacherAssignments,
+  tenantAuditLogs,
 } from '../../db/schemas/tenant.schema.js';
 import type { TenantDb } from '../../db/tenant/tenant-db.js';
 import { ForbiddenError, NotFoundError } from '../../lib/errors.js';
@@ -19,14 +22,14 @@ export const AI_PAUSED_FOR_STUDENT = 'AI help is paused for you in this subject.
 
 /**
  * Called before any paid call for a student. Class switch first, then the student-and-subject switch.
- * No row means the switch is on.
+ * No row means the switch is on. Returns the class's yearly credit limit, which the caller checks next.
  */
 export async function assertStudentAiAllowed(
   db: TenantDb,
   input: { studentId: string; classId: string; subjectId: string },
-): Promise<void> {
+): Promise<{ classCreditLimit: number | null }> {
   const [classRow] = await db
-    .select({ enabled: aiClassControls.aiEnabled })
+    .select({ enabled: aiClassControls.aiEnabled, creditLimit: aiClassControls.creditLimit })
     .from(aiClassControls)
     .where(eq(aiClassControls.classId, input.classId))
     .limit(1);
@@ -38,6 +41,70 @@ export async function assertStudentAiAllowed(
     .where(and(eq(aiStudentControls.studentId, input.studentId), eq(aiStudentControls.subjectId, input.subjectId)))
     .limit(1);
   if (studentRow && !studentRow.enabled) throw new ForbiddenError(AI_PAUSED_FOR_STUDENT);
+  return { classCreditLimit: classRow?.creditLimit ?? null };
+}
+
+const DEFAULT_DAILY_QUESTIONS = 10;
+
+export interface DailyQuestions {
+  limit: number;
+  used: number;
+  remaining: number;
+}
+
+/** Questions each student may ask in a day, over all subjects. The same for the whole school. */
+export async function getDailyLimit(db: TenantDb): Promise<number> {
+  const [row] = await db.select({ limit: schoolSettings.aiDailyQuestionLimit }).from(schoolSettings).limit(1);
+  return row?.limit ?? DEFAULT_DAILY_QUESTIONS;
+}
+
+/** What a student has asked since midnight at the school. Every question that reached the AI counts. */
+export async function dailyQuestions(db: TenantDb, studentId: string, timeZone: string): Promise<DailyQuestions> {
+  const [limit, [row]] = await Promise.all([
+    getDailyLimit(db),
+    db
+      .select({ used: sql<number>`count(*)::int` })
+      .from(aiUsageEvents)
+      .where(
+        and(
+          eq(aiUsageEvents.studentId, studentId),
+          eq(aiUsageEvents.feature, 'chat'),
+          sql`${aiUsageEvents.createdAt} >= date_trunc('day', now() AT TIME ZONE ${timeZone}::text) AT TIME ZONE ${timeZone}::text`,
+        ),
+      ),
+  ]);
+  const used = row?.used ?? 0;
+  return { limit, used, remaining: Math.max(0, limit - used) };
+}
+
+/** Called before any paid call for a student, after the switches. */
+export async function assertDailyQuestionsLeft(db: TenantDb, studentId: string, timeZone: string): Promise<void> {
+  const { limit, remaining } = await dailyQuestions(db, studentId, timeZone);
+  if (remaining > 0) return;
+  throw new ForbiddenError(
+    `You have used your ${limit} AI ${limit === 1 ? 'question' : 'questions'} for today. You can ask again tomorrow, or ask your teacher.`,
+  );
+}
+
+/** School admin only. Counts from the next question, also for students who already asked today. */
+export async function setDailyLimit(db: TenantDb, actor: TeachersActor, limit: number): Promise<void> {
+  if (!actor.effectiveRoles.includes('SCHOOL_ADMIN')) {
+    throw new ForbiddenError('Only the school admin can change the daily AI limit');
+  }
+  await db.transaction(async (tx) => {
+    const changed = await tx
+      .update(schoolSettings)
+      .set({ aiDailyQuestionLimit: limit, updatedAt: new Date() })
+      .returning({ id: schoolSettings.id });
+    if (changed.length === 0) throw new NotFoundError('School settings not found');
+    await tx.insert(tenantAuditLogs).values({
+      actorId: actor.userId,
+      actorRole: 'SCHOOL_ADMIN',
+      action: 'AI_DAILY_LIMIT_UPDATED',
+      entityType: 'school_settings',
+      metadata: { limit },
+    });
+  });
 }
 
 async function assertClassExists(db: TenantDb, classId: string): Promise<void> {
@@ -69,6 +136,41 @@ export async function setClassAi(
       classId: input.classId,
       aiEnabled: input.enabled,
       reason: input.reason,
+    });
+  });
+}
+
+/** School admin only. Sets how many credits a class may use in a contract year. Null removes the limit. */
+export async function setClassLimit(
+  db: TenantDb,
+  actor: TeachersActor,
+  input: { classId: string; creditLimit: number | null },
+): Promise<void> {
+  if (!actor.effectiveRoles.includes('SCHOOL_ADMIN')) {
+    throw new ForbiddenError('Only the school admin can set the AI credit limit of a class');
+  }
+  await assertClassExists(db, input.classId);
+  await db.transaction(async (tx) => {
+    const [saved] = await tx
+      .insert(aiClassControls)
+      .values({
+        classId: input.classId,
+        aiEnabled: true,
+        creditLimit: input.creditLimit,
+        updatedByAuthUserId: actor.userId,
+      })
+      // The on/off switch of an existing row is left as it is.
+      .onConflictDoUpdate({
+        target: aiClassControls.classId,
+        set: { creditLimit: input.creditLimit, updatedByAuthUserId: actor.userId, updatedAt: new Date() },
+      })
+      .returning({ aiEnabled: aiClassControls.aiEnabled });
+    await tx.insert(aiControlAudit).values({
+      actorAuthUserId: actor.userId,
+      scope: 'class_limit',
+      classId: input.classId,
+      aiEnabled: saved!.aiEnabled,
+      creditLimit: input.creditLimit,
     });
   });
 }
@@ -224,6 +326,7 @@ export async function listControlAudit(db: TenantDb, actor: TeachersActor, limit
     studentId: row.studentId,
     subjectId: row.subjectId,
     aiEnabled: row.aiEnabled,
+    creditLimit: row.creditLimit,
     reason: row.reason,
     actorAuthUserId: row.actorAuthUserId,
   }));

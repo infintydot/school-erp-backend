@@ -8,8 +8,12 @@ import type { TeachersActor } from '../teachers/teaching-access.js';
 import type { AiOwnerService } from './ai-usage.owner.js';
 import {
   aiSwitchSchema,
+  classLimitSchema,
   classParamSchema,
+  dailyLimitSchema,
   modelParamSchema,
+  packageParamSchema,
+  packageSchema,
   planSchema,
   rangeQuerySchema,
   rateSchema,
@@ -63,6 +67,45 @@ export function createAiUsageAdminRoutes(
     return c.json(okResponse(rates), 200);
   });
 
+  routes.post('/packages', async (c) => {
+    const body = packageSchema.parse(await c.req.json());
+    const packages = await service.savePackage(null, body, c.get('authUser')!.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      action: 'AI_PACKAGE_CREATED',
+      resource: `ai-packages/${body.name}`,
+      statusCode: 201,
+      metadata: body,
+    });
+    return c.json(okResponse(packages), 201);
+  });
+
+  routes.put('/packages/:packageId', async (c) => {
+    const { packageId } = packageParamSchema.parse(c.req.param());
+    const body = packageSchema.parse(await c.req.json());
+    const packages = await service.savePackage(packageId, body, c.get('authUser')!.id);
+    await audit.record({
+      ...extractActorMeta(c),
+      action: 'AI_PACKAGE_UPDATED',
+      resource: `ai-packages/${packageId}`,
+      statusCode: 200,
+      metadata: body,
+    });
+    return c.json(okResponse(packages), 200);
+  });
+
+  routes.delete('/packages/:packageId', async (c) => {
+    const { packageId } = packageParamSchema.parse(c.req.param());
+    const packages = await service.deletePackage(packageId);
+    await audit.record({
+      ...extractActorMeta(c),
+      action: 'AI_PACKAGE_DELETED',
+      resource: `ai-packages/${packageId}`,
+      statusCode: 200,
+    });
+    return c.json(okResponse(packages), 200);
+  });
+
   routes.put('/schools/:tenantId/plan', async (c) => {
     const { tenantId } = schoolParamSchema.parse(c.req.param());
     const plan: PlanInput = planSchema.parse(await c.req.json());
@@ -105,6 +148,21 @@ export function createSchoolAiRoutes(service: AiUsageService): Hono<AppEnv> {
     const body = aiSwitchSchema.parse(await c.req.json());
     await service.setClass(tenant, actorOf(c), classId, body);
     return c.json(okResponse({ classId, aiEnabled: body.enabled }), 200);
+  });
+
+  routes.put('/daily-limit', requirePermission('ai_controls:manage'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const { limit } = dailyLimitSchema.parse(await c.req.json());
+    await service.setDailyLimit(tenant, actorOf(c), limit);
+    return c.json(okResponse({ limit }), 200);
+  });
+
+  routes.put('/classes/:classId/limit', requirePermission('ai_controls:manage'), async (c) => {
+    const tenant = c.get('tenant')!;
+    const { classId } = classParamSchema.parse(c.req.param());
+    const { creditLimit } = classLimitSchema.parse(await c.req.json());
+    await service.setClassLimit(tenant, actorOf(c), classId, creditLimit);
+    return c.json(okResponse({ classId, creditLimit }), 200);
   });
 
   routes.get('/audit', requirePermission('ai_usage:read'), async (c) => {

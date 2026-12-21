@@ -1,4 +1,10 @@
 import { createAiUsageAdminRoutes, createSchoolAiRoutes, createTeacherAiRoutes } from '../modules/ai-usage/ai-usage.routes.js';
+import {
+  createParentAiSafetyRoutes,
+  createStaffAiSafetyRoutes,
+  createStudentAiSafetyRoutes,
+} from '../modules/ai-safety/ai-safety.routes.js';
+import type { AiSafetyService } from '../modules/ai-safety/ai-safety.service.js';
 import type { AiOwnerService } from '../modules/ai-usage/ai-usage.owner.js';
 import type { AiUsageService } from '../modules/ai-usage/ai-usage.service.js';
 import { Hono } from 'hono';
@@ -66,6 +72,7 @@ export interface ApiV1Deps {
   knowledgeService: KnowledgeService;
   doubtChatService: DoubtChatService;
   aiUsageService: AiUsageService;
+  aiSafetyService: AiSafetyService;
   aiOwnerService: AiOwnerService;
   paymentWebhookSecret: string;
   baseDomain: string;
@@ -116,6 +123,9 @@ export function createApiV1Routes(deps: ApiV1Deps): Hono<AppEnv> {
   // Adaptive Doubt Chatbot (Phase 4). Mounted before the broader teacher/student routers.
   tenantScoped.route('/teachers/knowledge', createKnowledgeRoutes(deps.knowledgeService));
   tenantScoped.route('/student/ai-doubts', createDoubtChatRoutes(deps.doubtChatService));
+  tenantScoped.route('/student/ai-safety', createStudentAiSafetyRoutes(deps.aiSafetyService));
+  tenantScoped.route('/parent/ai-safety', createParentAiSafetyRoutes(deps.aiSafetyService));
+  tenantScoped.route('/school/ai-safety', createStaffAiSafetyRoutes(deps.aiSafetyService));
   tenantScoped.route('/school/ai', createSchoolAiRoutes(deps.aiUsageService));
   tenantScoped.route('/teachers/ai', createTeacherAiRoutes(deps.aiUsageService));
   tenantScoped.route('/teachers', createTeachersRoutes(deps.teachersService));

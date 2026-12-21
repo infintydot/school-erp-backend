@@ -2,7 +2,7 @@ import type { TokenUsage } from '../ai-doubts/ai-provider.js';
 
 /**
  * Pure rules for AI usage. Credits are what a school's allowance counts in. Each model has a credit
- * weight per thousand input and output tokens, so the platform owner can change Google's prices
+ * weight per thousand input and output tokens, so the platform owner can change the AI provider's prices
  * without changing what a school has used.
  */
 

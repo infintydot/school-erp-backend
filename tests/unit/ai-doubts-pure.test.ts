@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { decryptSecret, encryptSecret } from '../../src/modules/ai-doubts/secret-box.js';
-import { chunkText, cosineSimilarity, selectSources, type CandidateChunk } from '../../src/modules/ai-doubts/knowledge-retrieval.js';
+import { chunkText, searchTerms, selectSources, type CandidateChunk } from '../../src/modules/ai-doubts/knowledge-retrieval.js';
 import {
   buildSystemInstruction,
   doubtBandFor,
@@ -9,7 +9,7 @@ import {
   truncateAnswer,
   MAX_ANSWER_LENGTH,
 } from '../../src/modules/ai-doubts/doubt-rules.js';
-import { GeminiClient, AiProviderError } from '../../src/modules/ai-doubts/ai-provider.js';
+import { AiProviderError, AiRefusalError, ClaudeClient } from '../../src/modules/ai-doubts/ai-provider.js';
 
 const KEY = randomBytes(32).toString('base64');
 
@@ -52,47 +52,54 @@ describe('chunking', () => {
   });
 });
 
-describe('cosine similarity', () => {
-  it('is 1 for identical direction, 0 for orthogonal, and 0 for empty vectors', () => {
-    expect(cosineSimilarity([1, 2, 3], [2, 4, 6])).toBeCloseTo(1, 10);
-    expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0, 10);
-    expect(cosineSimilarity([0, 0], [1, 1])).toBe(0);
-  });
-});
-
-describe('source priority', () => {
-  const query = [1, 0];
-  const chunk = (id: string, docType: CandidateChunk['docType'], embedding: number[]): CandidateChunk => ({
+describe('searching notes', () => {
+  const chunk = (id: string, docType: CandidateChunk['docType'], content: string, chapter = 'Chapter 4 Laws of Motion'): CandidateChunk => ({
     chunkId: id,
     documentId: `doc-${id}`,
     documentTitle: `Doc ${id}`,
     docType,
-    chapter: 'Chapter 4',
-    content: `content ${id}`,
-    embedding,
+    chapter,
+    content,
+  });
+  const newton = 'Newton first law: a body stays at rest or in uniform motion unless a net force acts on it.';
+  const plants = 'Photosynthesis: green plants make food from sunlight, water and carbon dioxide.';
+
+  it('keeps the words that carry meaning, brings word forms together, and reads Tamil', () => {
+    expect(searchTerms('Please explain the FORCES in chapter 4')).toEqual(searchTerms('force'));
+    expect(searchTerms('refraction')).toEqual(searchTerms('refracted'));
+    expect(searchTerms('ஒளிச்சேர்க்கை என்றால் என்ன?')).toContain('ஒளிச்சேர்க்கை');
   });
 
   it('prefers teacher notes over a syllabus reference, even when the syllabus match is closer', () => {
-    const result = selectSources(query, [
-      chunk('syllabus', 'syllabus_reference', [1, 0]),
-      chunk('notes', 'teacher_notes', [0.9, 0.2]),
+    const result = selectSources({ question: 'Explain Newton first law of inertia' }, [
+      chunk('syllabus', 'syllabus_reference', `${newton} This is the law of inertia.`),
+      chunk('notes', 'teacher_notes', newton),
     ]);
     expect(result.mode).toBe('teacher_notes');
     expect(result.sources.map((s) => s.chunkId)).toEqual(['notes']);
   });
 
   it('falls back to the syllabus reference when no teacher chunk is relevant enough', () => {
-    const result = selectSources(query, [
-      chunk('notes', 'teacher_notes', [0, 1]),
-      chunk('syllabus', 'syllabus_reference', [1, 0.1]),
+    const result = selectSources({ question: 'What is photosynthesis?' }, [
+      chunk('notes', 'teacher_notes', newton),
+      chunk('syllabus', 'syllabus_reference', plants, 'Chapter 6 Life Processes'),
     ]);
     expect(result.mode).toBe('syllabus_reference');
     expect(result.sources[0]!.chunkId).toBe('syllabus');
   });
 
-  it('uses the syllabus fallback when nothing is relevant', () => {
-    const result = selectSources(query, [chunk('notes', 'teacher_notes', [0, 1])]);
-    expect(result).toEqual({ mode: 'syllabus_fallback', sources: [] });
+  it('uses the syllabus fallback when nothing is relevant, also when one common word matches', () => {
+    const notes = [chunk('notes', 'teacher_notes', newton)];
+    expect(selectSources({ question: 'Explain photosynthesis' }, notes)).toEqual({ mode: 'syllabus_fallback', sources: [] });
+    expect(selectSources({ question: 'Does the body need vitamins and minerals?' }, notes).sources).toEqual([]);
+  });
+
+  it('uses the question before for a follow-up, and the named chapter when there are no subject words', () => {
+    const notes = [chunk('motion', 'teacher_notes', newton), chunk('plants', 'teacher_notes', plants, 'Chapter 6 Life Processes')];
+    const followUp = selectSources({ question: 'Explain again with an example', previousQuestion: 'What is photosynthesis?' }, notes);
+    expect(followUp.sources.map((s) => s.chunkId)).toEqual(['plants']);
+    const chapter = selectSources({ question: 'Explain this chapter', chapter: 'laws of motion' }, notes);
+    expect(chapter.sources.map((s) => s.chunkId)).toEqual(['motion']);
   });
 });
 
@@ -142,83 +149,89 @@ describe('doubt bands and guardrails', () => {
   });
 });
 
-describe('Gemini client', () => {
-  function fakeFetch(responses: Array<{ status?: number; body: unknown }>) {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const impl = async (url: string, init?: RequestInit) => {
-      calls.push({ url, init });
+describe('Claude client', () => {
+  const usage = { input_tokens: 120, output_tokens: 40, cache_creation_input_tokens: null, cache_read_input_tokens: null };
+  const reply = (content: unknown[], stop_reason = 'end_turn') => ({
+    body: { id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-haiku-5-5', content, stop_reason, usage },
+  });
+
+  function setup(responses: Array<{ status?: number; body: unknown }>) {
+    const calls: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
+    const fetch = async (url: unknown, init?: RequestInit) => {
+      calls.push({ url: String(url), headers: new Headers(init?.headers), body: init?.body ? JSON.parse(init.body as string) : {} });
       const next = responses.shift()!;
       return new Response(JSON.stringify(next.body), {
         status: next.status ?? 200,
         headers: { 'content-type': 'application/json' },
       });
     };
-    return { impl, calls };
+    return { calls, client: new ClaudeClient('SECRET-KEY', { fetch, baseURL: 'https://example.test', maxRetries: 0 }) };
   }
+  const ask = { model: 'claude-haiku-5-5', systemInstruction: 'sys', history: [], userMessage: 'What is force?' };
 
-  it('sends the key only in the header and joins the answer parts', async () => {
-    const { impl, calls } = fakeFetch([
-      { body: { candidates: [{ content: { parts: [{ text: 'Force ' }, { text: 'is a push.' }] } }] } },
+  it('sends the key only in the header, starts with the student, and skips thinking in the answer', async () => {
+    const { client, calls } = setup([
+      reply([{ type: 'thinking', thinking: '', signature: 's' }, { type: 'text', text: 'Force ' }, { type: 'text', text: 'is a push.' }]),
     ]);
-    const client = new GeminiClient('SECRET-KEY', impl, 'https://example.test/v1beta');
-    const { text: answer, usage } = await client.generateText({
-      model: 'gemini-2.5-flash',
-      systemInstruction: 'sys',
-      history: [{ role: 'assistant', content: 'earlier' }],
-      userMessage: 'What is force?',
+    const result = await client.generateText({
+      ...ask,
+      history: [
+        { role: 'assistant', content: 'cut off' },
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello' },
+      ],
     });
-    expect(answer).toBe('Force is a push.');
-    expect(usage).toMatchObject({ estimated: true });
-    expect(calls[0]!.url).toBe('https://example.test/v1beta/models/gemini-2.5-flash:generateContent');
-    expect(calls[0]!.url).not.toContain('SECRET-KEY');
-    expect((calls[0]!.init!.headers as Record<string, string>)['x-goog-api-key']).toBe('SECRET-KEY');
-    const body = JSON.parse(calls[0]!.init!.body as string);
-    expect(body.contents.map((c: { role: string }) => c.role)).toEqual(['model', 'user']);
+    expect(result).toEqual({ text: 'Force is a push.', usage: { inputTokens: 120, outputTokens: 40, estimated: false } });
+    expect(calls[0]!.url).toBe('https://example.test/v1/messages');
+    expect(calls[0]!.headers.get('authorization')).toBe('Bearer SECRET-KEY');
+    expect(calls[0]!.body).toMatchObject({ model: 'claude-haiku-5-5', system: 'sys', output_config: { effort: 'low' } });
+    expect((calls[0]!.body.messages as Array<{ role: string }>).map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    // These settings are refused by current Claude models.
+    expect(calls[0]!.body).not.toHaveProperty('temperature');
   });
 
-  it('embeds in batches and checks the vector size', async () => {
-    const { impl, calls } = fakeFetch([
-      { body: { embeddings: [{ values: [0.1, 0.2] }, { values: [0.3, 0.4] }] } },
-    ]);
-    const client = new GeminiClient('k', impl, 'https://example.test/v1beta');
-    const { vectors } = await client.embedTexts({
-      model: 'gemini-embedding-001',
-      texts: ['a', 'b'],
-      taskType: 'RETRIEVAL_DOCUMENT',
-      dimensions: 2,
-    });
-    expect(vectors).toEqual([
-      [0.1, 0.2],
-      [0.3, 0.4],
-    ]);
-    expect(calls).toHaveLength(1);
+  it('turns a safety refusal into a message a student can read', async () => {
+    const { client } = setup([reply([], 'refusal')]);
+    const error = await client.generateText(ask).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AiRefusalError);
+    expect((error as Error).message).toContain('ask your teacher');
   });
 
-  it('reads the token counts Gemini reports, and counts thinking tokens as output', async () => {
-    const { impl } = fakeFetch([
-      {
-        body: {
-          candidates: [{ content: { parts: [{ text: 'Done.' }] } }],
-          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 30, thoughtsTokenCount: 10 },
-        },
-      },
+  it('sorts a student message first, and never passes on an answer to an unsafe one', async () => {
+    const json = (value: unknown) => reply([{ type: 'text', text: JSON.stringify(value) }]);
+    const { client, calls } = setup([
+      json({ category: 'ok', answer: ' Force is a push. ' }),
+      json({ category: 'unsuitable', answer: 'should not be shown' }),
+      reply([{ type: 'text', text: '{"category":"ok","answer":"cut o' }], 'max_tokens'),
     ]);
-    const client = new GeminiClient('k', impl, 'https://example.test/v1beta');
-    const { usage } = await client.generateText({
-      model: 'gemini-2.5-flash',
-      systemInstruction: 's',
-      history: [],
-      userMessage: 'q',
+    expect(await client.answerStudent(ask)).toMatchObject({ category: 'ok', text: 'Force is a push.' });
+    expect(calls[0]!.body).toMatchObject({ output_config: { effort: 'low', format: { type: 'json_schema' } } });
+    expect(await client.answerStudent(ask)).toMatchObject({ category: 'unsuitable', text: '' });
+    await expect(client.answerStudent(ask)).rejects.toBeInstanceOf(AiProviderError);
+  });
+
+  it('offers only models that accept the settings it sends', async () => {
+    const model = (id: string, supported: boolean) => ({
+      id, type: 'model', display_name: id, created_at: '2026-10-07T00:00:00Z', capabilities: { effort: { supported, low: { supported } } },
     });
-    expect(usage).toEqual({ inputTokens: 120, outputTokens: 40, estimated: false });
+    const { client } = setup([
+      { body: { data: [model('claude-haiku-5-5', true), model('claude-haiku-4-5', false)], has_more: false, first_id: null, last_id: null } },
+    ]);
+    expect(await client.listModels()).toEqual([{ id: 'claude-haiku-5-5', displayName: 'claude-haiku-5-5' }]);
   });
 
   it('turns provider errors into safe errors without the key', async () => {
-    const { impl } = fakeFetch([{ status: 400, body: { error: { message: 'API key not valid' } } }]);
-    const client = new GeminiClient('SECRET-KEY', impl, 'https://example.test/v1beta');
-    const error = await client.listModels().catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(AiProviderError);
-    expect((error as Error).message).toContain('API key not valid');
-    expect((error as Error).message).not.toContain('SECRET-KEY');
+    const failure = (status: number, message: string) => ({ status, body: { type: 'error', error: { type: 'api_error', message } } });
+    const { client } = setup([failure(401, 'invalid x-api-key'), failure(400, 'Your credit balance is too low'), failure(429, 'slow down')]);
+    const errors = [];
+    for (let i = 0; i < 3; i += 1) errors.push(await client.generateText(ask).catch((e: unknown) => e as AiProviderError));
+    expect(errors.every((e) => e instanceof AiProviderError)).toBe(true);
+    expect(errors.map((e) => (e as Error).message)).toEqual([
+      'Claude did not accept this API key.',
+      'AI provider error: Your credit balance is too low',
+      'AI provider error: slow down',
+    ]);
+    expect((errors[2] as AiProviderError).statusCode).toBe(429);
+    expect(JSON.stringify(errors)).not.toContain('SECRET-KEY');
   });
 });

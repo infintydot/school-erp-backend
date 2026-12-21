@@ -57,7 +57,7 @@ export function createKnowledgeRoutes(service: KnowledgeService): Hono<AppEnv> {
     return c.json(okResponse(created), 201);
   });
 
-  /** PDF upload: the text is read by Gemini, then saved as a draft for the teacher to review. */
+  /** PDF upload: the text is read by Claude, then saved as a draft for the teacher to review. */
   routes.post(
     '/documents/pdf',
     requirePermission('ai_knowledge:manage'),
@@ -126,6 +126,12 @@ export function createDoubtChatRoutes(service: DoubtChatService): Hono<AppEnv> {
     const { subjectId } = subjectQuerySchema.parse(c.req.query());
     const messages = await service.getHistory(tenant, user.id, subjectId);
     return c.json(okResponse(messages), 200);
+  });
+
+  routes.get('/today', async (c) => {
+    const tenant = c.get('tenant')!;
+    const user = c.get('authUser')!;
+    return c.json(okResponse(await service.getToday(tenant, user.id)), 200);
   });
 
   routes.post('/messages', async (c) => {

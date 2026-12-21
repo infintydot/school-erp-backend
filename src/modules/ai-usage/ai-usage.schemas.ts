@@ -17,6 +17,16 @@ export const aiSwitchSchema = z.object({
   reason: z.string().trim().max(200).nullable().optional(),
 });
 
+/** Null removes the limit. To stop a class completely, use its on/off switch. */
+export const classLimitSchema = z.object({
+  creditLimit: z.number().int('Use a whole number').min(1, 'Use 1 or more').max(100_000_000).nullable(),
+});
+
+/** The same bounds as the database column. */
+export const dailyLimitSchema = z.object({
+  limit: z.number().int('Use a whole number').min(1, 'Use 1 or more').max(200, 'Use 200 or less'),
+});
+
 export const rateSchema = z.object({
   kind: z.enum(['chat', 'embedding']),
   creditsPerThousandInput: z.number().min(0).max(1000),
@@ -25,8 +35,20 @@ export const rateSchema = z.object({
   pricePerMillionOutputInr: z.number().min(0).max(1_000_000),
 });
 
+export const packageParamSchema = z.object({ packageId: z.string().uuid('Invalid package') });
+
+export const packageSchema = z.object({
+  name: z.string().trim().min(1, 'Enter a name').max(60),
+  maxUsers: z.number().int().min(1).max(100_000),
+  creditAllowance: z.number().int().min(1).max(100_000_000),
+  priceAmountInr: z.number().min(0).max(100_000_000),
+  taxPercent: z.number().min(0).max(100),
+  priceIncludesTax: z.boolean(),
+});
+
 export const planSchema = z
   .object({
+    packageName: z.string().trim().min(1).max(60).nullable().default(null),
     creditAllowance: z.number().int().min(0).max(100_000_000),
     contractStart: isoDate,
     contractEnd: isoDate,

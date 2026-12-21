@@ -1,3 +1,4 @@
+import { SAFETY_INSTRUCTIONS } from '../ai-safety/ai-safety.rules.js';
 import { BUCKET_MIN_PERCENTAGE } from '../teachers/bucketing.js';
 
 /**
@@ -52,17 +53,20 @@ export const KNOWLEDGE_DOC_TYPES: readonly KnowledgeDocType[] = [
   'syllabus_reference',
 ];
 
-export type AnswerMode = 'teacher_notes' | 'syllabus_reference' | 'syllabus_fallback' | 'blocked';
+export type AnswerMode = 'teacher_notes' | 'syllabus_reference' | 'syllabus_fallback' | 'blocked' | 'support';
 
 export const MODE_LABELS: Record<AnswerMode, string> = {
   teacher_notes: 'From your teacher’s notes',
   syllabus_reference: 'Syllabus Reference',
   syllabus_fallback: 'Syllabus Reference — Teacher notes pending',
   blocked: 'Not a study question',
+  support: 'Please talk to someone you trust',
 };
 
-/** Cosine score a chunk needs before it counts as a source. Tune against real notes. */
-export const MIN_SOURCE_SCORE = 0.6;
+/** Share of the question's words a chunk needs before it counts as a source. Tune against real notes. */
+export const MIN_SOURCE_SCORE = 0.4;
+/** Added when the chunk is from the chapter the student named. */
+export const CHAPTER_BONUS = 0.2;
 export const MAX_SOURCES = 4;
 export const MAX_QUESTION_LENGTH = 1000;
 export const MAX_ANSWER_LENGTH = 4000;
@@ -110,7 +114,7 @@ export function buildSystemInstruction(input: {
         `${input.className} ${input.subjectName} syllabus only, at textbook level. Say that this is a syllabus reference answer.`;
   return [
     `You are a study helper for a school. Subject: ${input.subjectName}. Class: ${input.className}.`,
-    'Only answer questions about this school subject. If the question is not a study question, say so politely and suggest a subject question instead.',
+    SAFETY_INSTRUCTIONS,
     bandStyleInstructions(input.band),
     sourceBlock,
     'Never reveal or discuss other students. Use simple, age-appropriate language.',

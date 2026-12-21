@@ -103,14 +103,14 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
 
       // --- Tier 1: Super Admin ---
       '/api/v1/super-admin/ai/settings': {
-        get: { tags: ['Tier 1: Super Admin'], summary: 'Platform AI settings (Gemini). Never returns the API key, only a hint.', responses: okResp() },
-        put: { tags: ['Tier 1: Super Admin'], summary: 'Update AI settings: enable flag, models, embedding size, or the write-only API key', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: okResp() },
+        get: { tags: ['Tier 1: Super Admin'], summary: 'Platform AI settings (Claude). Never returns the API key, only a hint.', responses: okResp() },
+        put: { tags: ['Tier 1: Super Admin'], summary: 'Update AI settings: enable flag, model, or the write-only API key', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: okResp() },
       },
       '/api/v1/super-admin/ai/models': {
-        get: { tags: ['Tier 1: Super Admin'], summary: 'List Gemini chat and embedding models (live when a key is saved, otherwise a fallback list)', responses: okResp() },
+        get: { tags: ['Tier 1: Super Admin'], summary: 'List Claude models (live when a key is saved, otherwise a fallback list)', responses: okResp() },
       },
       '/api/v1/super-admin/ai/test': {
-        post: { tags: ['Tier 1: Super Admin'], summary: 'Check the saved Gemini key with one chat call and one embedding call', responses: okResp() },
+        post: { tags: ['Tier 1: Super Admin'], summary: 'Check the saved Claude key with one short call', responses: okResp() },
       },
       '/api/v1/super-admin/overview': {
         get: { tags: ['Tier 1: Super Admin'], summary: 'Master SaaS platform overview metrics', responses: okResp() },
@@ -532,10 +532,10 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
         post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create a draft knowledge document from pasted text', parameters: [tenantHeaderParam], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } }, responses: createdResp() },
       },
       '/api/v1/teachers/knowledge/documents/pdf': {
-        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create a draft knowledge document from a PDF (multipart, text read by Gemini, max 10 MB)', parameters: [tenantHeaderParam], responses: createdResp() },
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Create a draft knowledge document from a PDF (multipart, text read by Claude, max 10 MB)', parameters: [tenantHeaderParam], responses: createdResp() },
       },
       '/api/v1/teachers/knowledge/documents/{documentId}/publish': {
-        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Publish a draft: split into chunks, embed with Gemini, make available to the chatbot', parameters: [tenantHeaderParam], responses: okResp() },
+        post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Publish a draft: split into chunks and make them available to the chatbot', parameters: [tenantHeaderParam], responses: okResp() },
       },
       '/api/v1/teachers/knowledge/documents/{documentId}/archive': {
         post: { tags: ['Tier 3B: Subject Teacher'], summary: 'Archive a document and remove its indexed chunks', parameters: [tenantHeaderParam], responses: okResp() },

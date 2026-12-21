@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 
 /**
- * AES-256-GCM encryption for values stored in the database (the Gemini API key).
+ * AES-256-GCM encryption for values stored in the database (the Claude API keys).
  * The key comes from AI_SETTINGS_ENCRYPTION_KEY: 32 random bytes, base64 encoded.
  * Stored format: `v1.<iv>.<tag>.<ciphertext>` (all base64).
  */

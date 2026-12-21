@@ -1144,6 +1144,64 @@ export const TENANT_MIGRATIONS: readonly TenantMigration[] = [
       CREATE INDEX lesson_covers_staff_date_idx ON lesson_covers (cover_staff_id, cover_date);
     `,
   },
+  {
+    version: 17,
+    name: '0017_ai_class_credit_limits',
+    sql: `
+      -- NULL means the class has no limit of its own and shares the school's credits.
+      ALTER TABLE ai_class_controls ADD COLUMN credit_limit INTEGER CHECK (credit_limit > 0);
+      ALTER TABLE ai_control_audit ADD COLUMN credit_limit INTEGER;
+      ALTER TABLE ai_control_audit DROP CONSTRAINT IF EXISTS ai_control_audit_scope_check;
+      ALTER TABLE ai_control_audit ADD CONSTRAINT ai_control_audit_scope_check
+        CHECK (scope IN ('class','student','class_limit'));
+    `,
+  },
+  {
+    version: 18,
+    name: '0018_ai_daily_question_limit',
+    sql: `
+      ALTER TABLE school_settings ADD COLUMN ai_daily_question_limit INTEGER NOT NULL DEFAULT 10
+        CHECK (ai_daily_question_limit BETWEEN 1 AND 200);
+      CREATE INDEX ai_doubt_logs_student_idx ON ai_doubt_logs (student_id, created_at);
+    `,
+  },
+  {
+    version: 19,
+    name: '0019_ai_student_safeguards',
+    sql: `
+      -- One row per student with the latest answer. Every change is also written to tenant_audit_logs.
+      CREATE TABLE ai_consents (
+        student_id UUID PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+        granted BOOLEAN NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('parent','school')),
+        guardian_name TEXT NOT NULL,
+        recorded_by_auth_user_id TEXT NOT NULL,
+        recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        -- When the student confirmed that they are talking to an AI.
+        student_notice_at TIMESTAMPTZ
+      );
+      -- The text is copied, so staff can still follow up after the chat itself is deleted.
+      CREATE TABLE ai_safety_flags (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        class_id UUID REFERENCES classes(id) ON DELETE SET NULL,
+        subject_id UUID REFERENCES subjects(id) ON DELETE SET NULL,
+        message_id UUID REFERENCES ai_chat_messages(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('alert','report')),
+        category TEXT NOT NULL,
+        question TEXT NOT NULL,
+        answer TEXT,
+        student_note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        reviewed_at TIMESTAMPTZ,
+        reviewed_by_auth_user_id TEXT,
+        review_note TEXT
+      );
+      CREATE INDEX ai_safety_flags_open_idx ON ai_safety_flags (created_at) WHERE reviewed_at IS NULL;
+      CREATE INDEX ai_safety_flags_class_idx ON ai_safety_flags (class_id, created_at);
+      CREATE UNIQUE INDEX ai_safety_flags_report_uidx ON ai_safety_flags (message_id) WHERE kind = 'report';
+    `,
+  },
 ];
 
 export interface ProvisionTenantInput {

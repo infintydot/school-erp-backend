@@ -11,31 +11,21 @@ import {
 } from './school-ai-settings.store.js';
 import { decryptSecret, encryptSecret } from './secret-box.js';
 import {
-  AiProviderError,
-  GeminiClient,
+  CLAUDE_KEY_PREFIX,
+  ClaudeClient,
+  type AiModelInfo,
   type AiProvider,
-  type GeminiModelInfo,
 } from './ai-provider.js';
 
 const SETTINGS_ID = 'default';
 
 /** Used only when the live model list cannot be fetched (no key yet, or the provider is down). */
-export const FALLBACK_CHAT_MODELS: GeminiModelInfo[] = [
-  { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedMethods: ['generateContent'] },
-  { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite', supportedMethods: ['generateContent'] },
-  { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedMethods: ['generateContent'] },
-];
-export const FALLBACK_EMBEDDING_MODELS: GeminiModelInfo[] = [
-  { id: 'gemini-embedding-001', displayName: 'Gemini Embedding 001', supportedMethods: ['embedContent'] },
-];
-export const ALLOWED_EMBEDDING_DIMENSIONS = [256, 512, 768, 1024, 1536, 3072] as const;
+export const FALLBACK_CHAT_MODELS: AiModelInfo[] = [{ id: 'claude-haiku-5-5', displayName: 'Claude Haiku 5.5' }];
 
 export interface AiSettingsView {
   enabled: boolean;
-  provider: 'gemini';
+  provider: 'claude';
   chatModel: string;
-  embeddingModel: string;
-  embeddingDimensions: number;
   apiKeyConfigured: boolean;
   apiKeyHint: string | null;
   encryptionKeyConfigured: boolean;
@@ -45,8 +35,6 @@ export interface AiSettingsView {
 export interface UpdateAiSettingsInput {
   enabled?: boolean;
   chatModel?: string;
-  embeddingModel?: string;
-  embeddingDimensions?: number;
   /** A new key to store. `null` removes the stored key. Omit to keep the current key. */
   apiKey?: string | null;
 }
@@ -54,11 +42,9 @@ export interface UpdateAiSettingsInput {
 export interface RuntimeAi {
   provider: AiProvider;
   chatModel: string;
-  embeddingModel: string;
-  embeddingDimensions: number;
 }
 
-/** Which Gemini key a school's AI calls use. */
+/** Which Claude key a school's AI calls use. */
 export type AiKeySource = 'school' | 'platform' | 'none';
 
 export interface SchoolAiSettingsView {
@@ -67,7 +53,7 @@ export interface SchoolAiSettingsView {
   keySource: AiKeySource;
   apiKeyConfigured: boolean;
   apiKeyHint: string | null;
-  /** The last time the school's own key was checked with Gemini. */
+  /** The last time the school's own key was checked with Claude. */
   lastCheck: { ok: boolean; message: string; at: string } | null;
   updatedAt: string | null;
 }
@@ -81,14 +67,12 @@ export interface UpdateSchoolAiSettingsInput {
 export interface ConnectionTestResult {
   ok: true;
   chatModel: string;
-  embeddingModel: string;
-  dimensions: number;
 }
 
 export interface AiSettingsService {
   getSettings(): Promise<AiSettingsView>;
   updateSettings(input: UpdateAiSettingsInput, actorAuthUserId: string): Promise<AiSettingsView>;
-  listModels(): Promise<{ source: 'live' | 'fallback'; chat: GeminiModelInfo[]; embedding: GeminiModelInfo[] }>;
+  listModels(): Promise<{ source: 'live' | 'fallback'; chat: AiModelInfo[] }>;
   testConnection(): Promise<ConnectionTestResult>;
   getSchoolSettings(tenantId: string): Promise<SchoolAiSettingsView>;
   /** Settings for every school that has any. Schools without a row use the defaults from `getSchoolSettings`. */
@@ -108,6 +92,7 @@ interface StoredSettings {
   enabled: boolean;
   provider: string;
   chatModel: string;
+  /** Not used: notes are searched without AI. The columns are still required in the table. */
   embeddingModel: string;
   embeddingDimensions: number;
   apiKeyEncrypted: string | null;
@@ -117,10 +102,10 @@ interface StoredSettings {
 
 const DEFAULTS: StoredSettings = {
   enabled: false,
-  provider: 'gemini',
-  chatModel: 'gemini-2.5-flash',
-  embeddingModel: 'gemini-embedding-001',
-  embeddingDimensions: 768,
+  provider: 'claude',
+  chatModel: 'claude-haiku-5-5',
+  embeddingModel: 'none',
+  embeddingDimensions: 0,
   apiKeyEncrypted: null,
   apiKeyHint: null,
   updatedAt: new Date(0),
@@ -129,7 +114,7 @@ const DEFAULTS: StoredSettings = {
 export class PgAiSettingsService implements AiSettingsService {
   constructor(
     private readonly encryptionKey: string | undefined,
-    private readonly providerFactory: (apiKey: string) => AiProvider = (key) => new GeminiClient(key),
+    private readonly providerFactory: (apiKey: string) => AiProvider = (key) => new ClaudeClient(key),
     private readonly loadRow: () => Promise<StoredSettings | null> = async () => {
       const [row] = await getSaasDb()
         .select()
@@ -150,17 +135,50 @@ export class PgAiSettingsService implements AiSettingsService {
   ) {}
 
   private async current(): Promise<StoredSettings> {
-    return (await this.loadRow()) ?? DEFAULTS;
+    const row = (await this.loadRow()) ?? DEFAULTS;
+    return {
+      ...row,
+      provider: DEFAULTS.provider,
+      chatModel: row.chatModel.startsWith('claude-') ? row.chatModel : DEFAULTS.chatModel,
+      ...(this.isClaudeKey(row.apiKeyEncrypted) ? {} : { apiKeyEncrypted: null, apiKeyHint: null }),
+    };
+  }
+
+  private async school(tenantId: string): Promise<StoredSchoolAiSettings | null> {
+    const row = await this.schools.get(tenantId);
+    return row && this.withClaudeKeyOnly(row);
+  }
+
+  /** A key saved for the earlier provider counts as no key, so the owner is asked for a Claude key. */
+  private withClaudeKeyOnly(row: StoredSchoolAiSettings): StoredSchoolAiSettings {
+    if (this.isClaudeKey(row.apiKeyEncrypted)) return row;
+    return {
+      ...row,
+      apiKeyEncrypted: null,
+      apiKeyHint: null,
+      lastCheckOk: null,
+      lastCheckMessage: null,
+      lastCheckedAt: null,
+    };
+  }
+
+  private isClaudeKey(encrypted: string | null): boolean {
+    if (!encrypted) return false;
+    if (!this.encryptionKey) return true;
+    try {
+      return decryptSecret(encrypted, this.encryptionKey).startsWith(CLAUDE_KEY_PREFIX);
+    } catch {
+      // Unreadable is not the same as missing: `openKey` explains that it must be saved again.
+      return true;
+    }
   }
 
   async getSettings(): Promise<AiSettingsView> {
     const row = await this.current();
     return {
       enabled: row.enabled,
-      provider: 'gemini',
+      provider: 'claude',
       chatModel: row.chatModel,
-      embeddingModel: row.embeddingModel,
-      embeddingDimensions: row.embeddingDimensions,
       apiKeyConfigured: Boolean(row.apiKeyEncrypted),
       apiKeyHint: row.apiKeyHint,
       encryptionKeyConfigured: Boolean(this.encryptionKey),
@@ -174,13 +192,6 @@ export class PgAiSettingsService implements AiSettingsService {
 
     if (input.enabled !== undefined) next.enabled = input.enabled;
     if (input.chatModel !== undefined) next.chatModel = input.chatModel.trim();
-    if (input.embeddingModel !== undefined) next.embeddingModel = input.embeddingModel.trim();
-    if (input.embeddingDimensions !== undefined) {
-      if (!(ALLOWED_EMBEDDING_DIMENSIONS as readonly number[]).includes(input.embeddingDimensions)) {
-        throw new BadRequestError('Unsupported embedding size');
-      }
-      next.embeddingDimensions = input.embeddingDimensions;
-    }
 
     if (input.apiKey === null) {
       next.apiKeyEncrypted = null;
@@ -194,12 +205,14 @@ export class PgAiSettingsService implements AiSettingsService {
   }
 
   /**
-   * Checks a new key with Gemini, then encrypts it. A key Gemini refuses is never saved, so a typing
+   * Checks a new key with Claude, then encrypts it. A key Claude refuses is never saved, so a typing
    * mistake cannot replace a working key.
    */
   private async sealKey(rawKey: string): Promise<{ apiKeyEncrypted: string; apiKeyHint: string }> {
     const key = rawKey.trim();
-    if (key.length < 20) throw new BadRequestError('That does not look like a Gemini API key');
+    if (!key.startsWith(CLAUDE_KEY_PREFIX) || key.length < 20) {
+      throw new BadRequestError(`That does not look like a Claude API key. It starts with ${CLAUDE_KEY_PREFIX}`);
+    }
     if (!this.encryptionKey) {
       throw new ServiceUnavailableError(
         'AI_SETTINGS_ENCRYPTION_KEY is not set on the server, so the API key cannot be stored.',
@@ -208,7 +221,7 @@ export class PgAiSettingsService implements AiSettingsService {
     try {
       await this.providerFactory(key).listModels();
     } catch (error) {
-      const reason = error instanceof AppError ? error.message : 'The key could not be checked with Gemini.';
+      const reason = error instanceof AppError ? error.message : 'The key could not be checked with Claude.';
       throw new BadRequestError(`The key was not saved. ${reason}`);
     }
     return { apiKeyEncrypted: encryptSecret(key, this.encryptionKey), apiKeyHint: key.slice(-4) };
@@ -224,36 +237,21 @@ export class PgAiSettingsService implements AiSettingsService {
     } catch (error) {
       // Happens when the server's encryption key was changed after the API key was saved.
       logger.error({ err: error }, 'A saved AI key could not be decrypted');
-      throw new ServiceUnavailableError('The saved Gemini API key cannot be read. The platform owner must save it again.');
+      throw new ServiceUnavailableError('The saved Claude API key cannot be read. The platform owner must save it again.');
     }
   }
 
   private async apiKey(): Promise<string> {
-    return this.openKey((await this.current()).apiKeyEncrypted, 'No Gemini API key is configured yet.');
+    return this.openKey((await this.current()).apiKeyEncrypted, 'No Claude API key is configured yet.');
   }
 
   async listModels() {
-    const row = await this.current();
-    if (!row.apiKeyEncrypted || !this.encryptionKey) {
-      return {
-        source: 'fallback' as const,
-        chat: FALLBACK_CHAT_MODELS,
-        embedding: FALLBACK_EMBEDDING_MODELS,
-      };
-    }
+    const fallback = { source: 'fallback' as const, chat: FALLBACK_CHAT_MODELS };
+    if (!(await this.current()).apiKeyEncrypted || !this.encryptionKey) return fallback;
     try {
-      const models = await this.providerFactory(await this.apiKey()).listModels();
-      const chat = models.filter(
-        (m) => m.supportedMethods.includes('generateContent') && m.id.startsWith('gemini'),
-      );
-      const embedding = models.filter((m) => m.supportedMethods.includes('embedContent'));
-      return { source: 'live' as const, chat, embedding };
+      return { source: 'live' as const, chat: await this.providerFactory(await this.apiKey()).listModels() };
     } catch {
-      return {
-        source: 'fallback' as const,
-        chat: FALLBACK_CHAT_MODELS,
-        embedding: FALLBACK_EMBEDDING_MODELS,
-      };
+      return fallback;
     }
   }
 
@@ -262,33 +260,20 @@ export class PgAiSettingsService implements AiSettingsService {
   }
 
   private async runConnectionTest(row: StoredSettings, apiKey: string): Promise<ConnectionTestResult> {
-    const provider = this.providerFactory(apiKey);
     try {
-      await provider.generateText({
+      await this.providerFactory(apiKey).generateText({
         model: row.chatModel,
         systemInstruction: 'Reply with the single word OK.',
         history: [],
         userMessage: 'Ping',
-        maxOutputTokens: 16,
+        maxOutputTokens: 1024,
       });
-      const { vectors } = await provider.embedTexts({
-        model: row.embeddingModel,
-        texts: ['connection test'],
-        taskType: 'RETRIEVAL_DOCUMENT',
-        dimensions: row.embeddingDimensions,
-      });
-      const [vector] = vectors;
-      if (!vector) throw new AiProviderError('The embedding model returned no vector.');
     } catch (error) {
-      const reason = error instanceof AppError ? error.message : 'Gemini could not be reached.';
+      if (error instanceof ServiceUnavailableError) throw error;
+      const reason = error instanceof AppError ? error.message : 'Claude could not be reached.';
       throw new BadRequestError(`The connection test failed. ${reason}`);
     }
-    return {
-      ok: true,
-      chatModel: row.chatModel,
-      embeddingModel: row.embeddingModel,
-      dimensions: row.embeddingDimensions,
-    };
+    return { ok: true, chatModel: row.chatModel };
   }
 
   private schoolView(
@@ -311,13 +296,13 @@ export class PgAiSettingsService implements AiSettingsService {
   }
 
   async getSchoolSettings(tenantId: string): Promise<SchoolAiSettingsView> {
-    const [platform, school] = await Promise.all([this.current(), this.schools.get(tenantId)]);
+    const [platform, school] = await Promise.all([this.current(), this.school(tenantId)]);
     return this.schoolView(tenantId, school, platform);
   }
 
   async listSchoolSettings(): Promise<Map<string, SchoolAiSettingsView>> {
     const [platform, rows] = await Promise.all([this.current(), this.schools.list()]);
-    return new Map(rows.map((row) => [row.tenantId, this.schoolView(row.tenantId, row, platform)]));
+    return new Map(rows.map((row) => [row.tenantId, this.schoolView(row.tenantId, this.withClaudeKeyOnly(row), platform)]));
   }
 
   async updateSchoolSettings(
@@ -340,7 +325,7 @@ export class PgAiSettingsService implements AiSettingsService {
     } else if (typeof input.apiKey === 'string') {
       Object.assign(patch, await this.sealKey(input.apiKey), {
         lastCheckOk: true,
-        lastCheckMessage: 'Gemini accepted this key.',
+        lastCheckMessage: 'Claude accepted this key.',
         lastCheckedAt: new Date(),
       });
     }
@@ -351,13 +336,13 @@ export class PgAiSettingsService implements AiSettingsService {
   private schoolKey(school: StoredSchoolAiSettings | null, platform: StoredSettings): string {
     return this.openKey(
       school?.apiKeyEncrypted ?? platform.apiKeyEncrypted,
-      'No Gemini API key is set for this school yet. The platform owner needs to add one.',
+      'No Claude API key is set for this school yet. The platform owner needs to add one.',
     );
   }
 
   async testSchoolConnection(tenantId: string, actorAuthUserId: string): Promise<ConnectionTestResult> {
     if (!(await this.schools.schoolExists(tenantId))) throw new NotFoundError('School not found');
-    const [platform, school] = await Promise.all([this.current(), this.schools.get(tenantId)]);
+    const [platform, school] = await Promise.all([this.current(), this.school(tenantId)]);
     const apiKey = this.schoolKey(school, platform);
     // The result is kept only for the school's own key. The default key is shared, so it has its own test.
     const record = async (ok: boolean, message: string) => {
@@ -370,7 +355,7 @@ export class PgAiSettingsService implements AiSettingsService {
     };
     try {
       const result = await this.runConnectionTest(platform, apiKey);
-      await record(true, 'Answers and note search both work with this key.');
+      await record(true, 'Claude answers with this key.');
       return result;
     } catch (error) {
       await record(false, error instanceof AppError ? error.message : 'The AI connection test failed.');
@@ -379,7 +364,7 @@ export class PgAiSettingsService implements AiSettingsService {
   }
 
   async getRuntime(tenantId: string): Promise<RuntimeAi> {
-    const [platform, school] = await Promise.all([this.current(), this.schools.get(tenantId)]);
+    const [platform, school] = await Promise.all([this.current(), this.school(tenantId)]);
     // 403, not 503: the apps show the reason for a 4xx, but replace a 5xx message with "try again shortly".
     if (!platform.enabled) {
       throw new ForbiddenError('AI help is turned off by the platform owner.');
@@ -390,8 +375,6 @@ export class PgAiSettingsService implements AiSettingsService {
     return {
       provider: this.providerFactory(this.schoolKey(school, platform)),
       chatModel: platform.chatModel,
-      embeddingModel: platform.embeddingModel,
-      embeddingDimensions: platform.embeddingDimensions,
     };
   }
 }
